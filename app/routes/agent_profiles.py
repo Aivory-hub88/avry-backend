@@ -32,6 +32,9 @@ tenant's messages to Aivory Cerveau instead of the legacy agent loop. It is
 deliberately NOT exposed on the dashboard-facing GET/PUT/DELETE routes above:
 there is no UI for it yet, and an operator's own JWT should never be able to
 read or flip which engine serves them.
+
+Some agent types have no legacy implementation left to run on: see
+CERVEAU_ONLY_AGENT_TYPES and effective_engine().
 """
 
 import logging
@@ -56,6 +59,22 @@ AGENT_TYPES = {a["agent_type"] for a in AGENT_ROSTER}
 # Canonical first-name identity per agent type (Geno/Teo/Lex/Finn/Ofira),
 # used only as a bridge/Cerveau-facing fallback -- see internal_get().
 AGENT_DEFAULT_NAMES = {a["agent_type"]: a["name"] for a in AGENT_ROSTER}
+
+# Agent types whose tools and memory only exist on Cerveau. The VPS bridge
+# (telegram-agent.js) forces them there regardless of the stored flag, so every
+# engine decision here has to agree -- including for tenants with no row.
+CERVEAU_ONLY_AGENT_TYPES = frozenset(
+    {"marketing_content", "deep_researcher", "data_analyst", "operations_inventory"}
+)
+
+
+def effective_engine(agent_type: str, stored: Optional[str] = None) -> str:
+    """The engine that actually serves `agent_type`. `stored` is the row's
+    `engine` value, or None when there is no row."""
+    if agent_type in CERVEAU_ONLY_AGENT_TYPES:
+        return "cerveau"
+    return stored or "legacy"
+
 
 # Per-field length caps: generous enough for a real business identity, small
 # enough that a profile can't blow up prompt size or hide a jailbreak essay.
@@ -168,8 +187,12 @@ def load_profile(user_id: str, agent_type: str) -> Optional[dict]:
 
 
 def load_profile_internal(user_id: str, agent_type: str) -> Optional[dict]:
-    """Same as load_profile(), plus `engine`. The value is bridge-facing only —
-    see the module docstring for why it is never exposed on a dashboard route."""
+    """Same as load_profile(), plus the effective `engine`. The value is
+    bridge-facing only — see the module docstring for why it is never exposed on
+    a dashboard route.
+
+    A Cerveau-only type with no row yet returns just `{"engine": "cerveau"}`
+    rather than None, so engine gates don't read the missing row as legacy."""
     conn = _connect()
     try:
         _ensure_schema(conn)
@@ -180,7 +203,13 @@ def load_profile_internal(user_id: str, agent_type: str) -> Optional[dict]:
                 (user_id, agent_type),
             )
             row = cur.fetchone()
-        return _row_to_profile(row, _INTERNAL_COLUMNS) if row else None
+        if row:
+            profile = _row_to_profile(row, _INTERNAL_COLUMNS)
+            profile["engine"] = effective_engine(agent_type, profile.get("engine"))
+            return profile
+        if agent_type in CERVEAU_ONLY_AGENT_TYPES:
+            return {"engine": effective_engine(agent_type)}
+        return None
     finally:
         conn.close()
 
@@ -304,7 +333,7 @@ async def upload_knowledge_document(
         logger.error(f"profile lookup failed before knowledge upload: {e}")
         raise HTTPException(status_code=503, detail="Profile store unavailable")
 
-    to_cerveau = ((current or {}).get("engine") or "legacy") == "cerveau"
+    to_cerveau = effective_engine(agent_type, (current or {}).get("engine")) == "cerveau"
     # Only the Cerveau path can afford the large extraction: on the legacy path
     # the text is headed for a 12 000-char prompt field, so extracting more
     # would just be thrown away.
@@ -382,10 +411,16 @@ def upsert_profile(agent_type: str, body: ProfileUpdate, user: dict = Depends(ge
                     (user["user_id"], agent_type),
                 )
                 row = cur.fetchone()
-                if row and row[0] == "cerveau":
+                if effective_engine(agent_type, row[0] if row else None) == "cerveau":
                     values["agent_name"] = AGENT_DEFAULT_NAMES.get(agent_type)
 
-            cols = list(values.keys())
+            columns = dict(values)
+            if agent_type in CERVEAU_ONLY_AGENT_TYPES:
+                # Override the column's 'legacy' default (and a stale stored
+                # value) for readers of the table itself. Other types leave
+                # `engine` out so their rollout flag is never touched.
+                columns["engine"] = effective_engine(agent_type)
+            cols = list(columns.keys())
             assignments = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols)
             cur.execute(
                 f"""
@@ -394,7 +429,7 @@ def upsert_profile(agent_type: str, body: ProfileUpdate, user: dict = Depends(ge
                 ON CONFLICT (user_id, agent_type)
                 DO UPDATE SET {assignments}, updated_at = now()
                 """,
-                [user["user_id"], agent_type, *[values[c] for c in cols]],
+                [user["user_id"], agent_type, *[columns[c] for c in cols]],
             )
         conn.commit()
         logger.info(f"Agent profile saved: {agent_type} for {user['user_id']}")
