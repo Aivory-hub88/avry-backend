@@ -14,8 +14,8 @@ strings used end to end: the marketing site's product id, the id avry-payments
 prices the Midtrans transaction from, the id granted in
 `routes/entitlements.py`, and the value stored in `identity.user_tiers.tier`.
 
-    operational  — $20/mo
-    business     — $99/mo
+    operational  — $15/mo
+    business     — $50/mo
     enterprise   — sales-assisted, no self-serve price
 
 Pre-rebrand ids are accepted on read (see `ALIASES`) so rows written by the
@@ -56,18 +56,17 @@ DISPLAY_NAMES: Dict[str, str] = {
 #: sales-assisted and no figure is published, so nothing may charge for it
 #: self-serve. Mirrors `FIXED_PRICES_USD` in avry-payments' pricing.py.
 MONTHLY_PRICE_USD: Dict[str, int] = {
-    "operational": 20,
-    "business": 99,
+    "operational": 15,
+    "business": 50,
 }
 
 #: Monthly Intelligence Credit allowance per tier.
 #:
 #: A credit is a unit of LLM spend, not a message: the bridge charges each
 #: agent turn by what OpenRouter actually billed for it (see
-#: `CREDIT_COST_USD`). The allowances are sized so a tier that spends its whole
-#: allowance at peak DeepSeek rates still keeps about a 70% margin
-#: (Operational ~66%, Business ~70%). Enterprise is per contract; this is only
-#: the default when no contract figure is stored.
+#: `CREDIT_COST_USD`). A tier that spends its whole allowance keeps at least a
+#: 65% margin (Operational ~73%, Business ~65%). Enterprise is per contract;
+#: this is only the default when no contract figure is stored.
 TIER_ALLOWANCES: Dict[str, int] = {
     "operational": 1500,
     "business": 6500,
@@ -76,19 +75,19 @@ TIER_ALLOWANCES: Dict[str, int] = {
 
 #: LLM spend one credit covers, in USD (OpenRouter's billed cost plus its
 #: 5.5% top-up fee). Every price that sells credits must keep at least a 65%
-#: margin over this: Business is $99 / 6,500 = $0.0152 a credit, the cheapest
+#: margin over this: Business is $50 / 6,500 = $0.0077 a credit, the cheapest
 #: top-up pack $1,000 / 76,000 = $0.0132. Raising it gives customers more
 #: tokens per credit and lowers every one of those margins.
-CREDIT_COST_USD = 0.004365
+CREDIT_COST_USD = 0.00269
 
 #: OpenRouter bills a 5.5% fee on the balance it spends from.
 OPENROUTER_FEE = 1.055
 
 #: Tokens one credit buys on DeepSeek V4.1 Flash, for display only (the
-#: ledger meters dollars). Published range since 2026-11-07: Operational's
-#: 1,500 credits read as about 42M-65M tokens a month.
-TOKENS_PER_CREDIT_PEAK = 28000
-TOKENS_PER_CREDIT_OFFPEAK = 43334
+#: ledger meters dollars). Published range since 2026-12-03: Operational's
+#: 1,500 credits read as about 26M-40M tokens a month.
+TOKENS_PER_CREDIT_PEAK = 17250
+TOKENS_PER_CREDIT_OFFPEAK = 26700
 
 #: One credit used to be one agent message. Balances still in those units are
 #: converted on first touch: the unspent part of the monthly allowance keeps

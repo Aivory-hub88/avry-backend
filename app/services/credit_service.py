@@ -37,7 +37,7 @@ from app.services import tiers
 logger = logging.getLogger(__name__)
 
 # Monthly credit allowance per tier — mirrors the pricing page
-# (operational $20/1,500cr, business $99/6,500cr, enterprise sales-assisted).
+# (operational $15/1,500cr, business $50/6,500cr, enterprise sales-assisted).
 # The table itself lives in app/services/tiers.py so the gates, the allowances
 # and the published prices cannot drift apart again; the previous comment here
 # still quoted $20/$44, prices that had not been charged for some time.

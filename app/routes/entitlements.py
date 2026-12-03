@@ -21,6 +21,7 @@ Product -> effect, following the pricing page and credit_service.TIER_ALLOWANCES
     ai_snapshot   -> feature 'snapshot'
     ai_blueprint  -> feature 'blueprint'
     ai_fullstack  -> features 'snapshot' + 'blueprint', plus 1 month of tier 'business'
+    ai_starter    -> features 'snapshot' + 'blueprint', plus 1 month of tier 'operational'
     credits_<n>   -> +n credits on top of the current balance
 """
 
@@ -66,6 +67,7 @@ TIER_PRODUCTS = {
 # A product may unlock more than one feature (the bundle unlocks both), so the
 # value is always a tuple even when it holds a single flag.
 FEATURE_PRODUCTS = {
+    "ai_starter": ("snapshot", "blueprint"),
     "ai_snapshot": ("snapshot",),
     "ai_blueprint": ("blueprint",),
     "ai_fullstack": ("snapshot", "blueprint"),
@@ -77,9 +79,10 @@ FEATURE_PRODUCTS = {
 
 # The bundle also carries one month of the Business plan (the pricing page
 # lists it: "Includes 1 month Business plan"). Applied on top of the features
-# above, never as a downgrade: an enterprise customer keeps their tier and
-# expiry untouched.
+# above, never as a downgrade: an enterprise customer, or a live Business
+# subscriber buying the Operational month, keeps their tier and expiry untouched.
 BUNDLE_BONUS_TIER = {
+    "ai_starter": "operational",
     "ai_fullstack": "business",
     "ai_bundle": "business",
     "full_stack": "business",
@@ -259,18 +262,26 @@ def grant_entitlement(body: GrantRequest):
                 if bonus_tier:
                     cur.execute(
                         """
-                        UPDATE identity.user_tiers
-                           SET tier = CASE WHEN tier IN ('enterprise', 'intelligence')
-                                           THEN tier ELSE %s END,
-                               expires_at = CASE WHEN tier IN ('enterprise', 'intelligence')
-                                                 THEN expires_at
-                                                 ELSE GREATEST(COALESCE(expires_at, now()), now())
+                        WITH cur_tier AS (
+                            SELECT user_id,
+                                   (tier IN ('enterprise', 'intelligence')
+                                    OR (%s = 'operational'
+                                        AND tier IN ('business', 'pro', 'acceleration')
+                                        AND (expires_at IS NULL OR expires_at > now()))) AS keep
+                              FROM identity.user_tiers
+                             WHERE user_id = %s
+                        )
+                        UPDATE identity.user_tiers t
+                           SET tier = CASE WHEN c.keep THEN t.tier ELSE %s END,
+                               expires_at = CASE WHEN c.keep THEN t.expires_at
+                                                 ELSE GREATEST(COALESCE(t.expires_at, now()), now())
                                                       + make_interval(days => %s) END,
                                updated_at = now()
-                         WHERE user_id = %s
-                        RETURNING tier, expires_at
+                          FROM cur_tier c
+                         WHERE t.user_id = c.user_id
+                        RETURNING t.tier, t.expires_at
                         """,
-                        (bonus_tier, SUBSCRIPTION_DAYS, body.user_id),
+                        (bonus_tier, body.user_id, bonus_tier, SUBSCRIPTION_DAYS),
                     )
                     trow = cur.fetchone()
                     detail.update(
