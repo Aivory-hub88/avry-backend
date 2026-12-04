@@ -3,7 +3,7 @@ User model for authentication system.
 """
 
 from pydantic import BaseModel, EmailStr
-from typing import List, Optional
+from typing import Any, List, Optional
 from datetime import datetime
 
 
@@ -26,6 +26,10 @@ class UserCreate(BaseModel):
     # Cloudflare Turnstile token from the landing widget (action "signup").
     # Checked by app.services.turnstile before the account is created.
     turnstile_token: Optional[str] = None
+    # Optional first-party attribution payload from `av_attr` cookie.
+    # Typed as Any so malformed client data is sanitized/ignored rather than
+    # rejecting registration with HTTP 422.
+    attribution: Optional[Any] = None
 
 
 class UserLogin(BaseModel):

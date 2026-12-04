@@ -18,6 +18,7 @@ from app.models.user import (
     Session, TokenPair, AuthResponse,
 )
 from app.utils.id_generator import generate_id
+from app.utils.attribution import sanitize_attribution
 
 # Lazy import so the module loads even if asyncpg isn't installed yet
 try:
@@ -269,6 +270,7 @@ class AuthService:
 
         user_id       = generate_id("user")
         password_hash = self.hash_password(user_data.password)
+        attribution   = sanitize_attribution(user_data.attribution)
 
         # ── Persist user ──────────────────────────────────────────────────────
         if pg_up:
@@ -278,6 +280,7 @@ class AuthService:
                 password_hash=password_hash,
                 account_type="free",
                 company_name=user_data.company_name,
+                attribution=attribution,
             )
             user = {
                 "user_id":      row["id"],
@@ -296,6 +299,7 @@ class AuthService:
                 "password_hash": password_hash,
                 "account_type": "free",
                 "company_name": user_data.company_name,
+                "attribution":  attribution,
                 "created_at":   _now().isoformat(),
                 "updated_at":   _now().isoformat(),
             }
