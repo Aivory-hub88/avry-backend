@@ -445,8 +445,24 @@ async def insert_user(
     password_hash: str,
     account_type: str = "free",
     company_name: Optional[str] = None,
+    attribution: Optional[dict] = None,
 ) -> dict:
     pool = await get_pool()
+    if attribution is not None:
+        try:
+            row = await pool.fetchrow(
+                """
+                INSERT INTO users (id, email, password_hash, account_type, company_name, attribution)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+                RETURNING id, email, account_type, company_name, created_at, updated_at
+                """,
+                user_id, email, password_hash, account_type, company_name, json.dumps(attribution),
+            )
+            return dict(row)
+        except asyncpg.UndefinedColumnError:
+            logger.warning(
+                "users.attribution column missing — falling back to insert without attribution"
+            )
     row = await pool.fetchrow(
         """
         INSERT INTO users (id, email, password_hash, account_type, company_name)
