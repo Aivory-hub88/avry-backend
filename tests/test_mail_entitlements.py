@@ -6,6 +6,7 @@ recording fake cursor and Mail by a patched `httpx.request`. Run via
 """
 
 import datetime
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -90,6 +91,7 @@ def _resp(status=200, body=None):
     return r
 
 
+PW = "correct-horse-9"
 ENV = {"MAIL_API_URL": "https://mail.test/", "MAIL_INTERNAL_TOKEN": "s3cret"}
 
 
@@ -238,13 +240,13 @@ class MailEndpoints(unittest.TestCase):
 
     def test_claim_forwards_normalised_local_part_and_records_address(self):
         out, req, conn = self._call(
-            mail_routes.claim_address, mail_routes.ClaimRequest(local_part="  Budi.S "),
+            mail_routes.claim_address, mail_routes.ClaimRequest(local_part="  Budi.S ", password=PW),
             {"user_id": "u1"},
             resp=_resp(201, {"success": True, "data": {"id": "m1", "address": "budi.s@aivorymail.com", "imap_password": "pw"}}),
         )
         (method, url), kw = req.call_args
         self.assertEqual((method, url), ("POST", "https://mail.test/v1/internal/accounts/u1/claim"))
-        self.assertEqual(kw["json"], {"local_part": "budi.s"})
+        self.assertEqual(kw["json"], {"local_part": "budi.s", "password": PW})
         self.assertEqual(kw["headers"], {"x-internal-token": "s3cret"})
         self.assertEqual(out, {"ok": True, "address": "budi.s@aivorymail.com", "imap_password": "pw"})
         inserts = [c for c in conn.cur.calls if "INSERT INTO billing.mail_claims" in c[0]]
@@ -254,15 +256,61 @@ class MailEndpoints(unittest.TestCase):
     def test_claim_rejects_bad_names_before_calling_mail(self):
         for bad in ("", "ab", "a b", "x@y", "-lead", "trail.", "a" * 40):
             with self.assertRaises(HTTPException) as cm:
-                self._call(mail_routes.claim_address, mail_routes.ClaimRequest(local_part=bad), {"user_id": "u1"})
+                self._call(mail_routes.claim_address, mail_routes.ClaimRequest(local_part=bad, password=PW), {"user_id": "u1"})
             self.assertEqual(cm.exception.status_code, 400, bad)
+
+    def test_claim_password_rules_reject_before_calling_mail(self):
+        bad = [None, "", "short7!", "x" * 129, "        ", "BUDI", "budi@aivorymail.com", 12345678, ["pass1234"]]
+        for pw in bad:
+            with self.assertRaises(HTTPException) as cm:
+                _, req, _ = self._call(
+                    mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi", password=pw),
+                    {"user_id": "u1"},
+                )
+            self.assertEqual(cm.exception.status_code, 400, repr(pw))
+            self.assertNotIn(str(pw), str(cm.exception.detail) or "~~") if pw and len(str(pw)) > 8 else None
+
+    def test_claim_with_boundary_passwords_reaches_mail(self):
+        for pw in ("12345678", "p" * 128):
+            out, req, _ = self._call(
+                mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi", password=pw),
+                {"user_id": "u1"}, resp=_resp(201, {"success": True, "data": {"address": "budi@aivorymail.com"}}),
+            )
+            self.assertEqual(req.call_args.kwargs["json"]["password"], pw)
+
+    def test_password_never_reaches_logs_responses_or_errors(self):
+        secret = "S3cretPassw0rd!xyz"
+        with self.assertLogs(level="DEBUG") as logs:
+            import logging
+            logging.getLogger("probe").debug("start")
+            # success
+            out, _, _ = self._call(
+                mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi", password=secret),
+                {"user_id": "u1"}, resp=_resp(201, {"success": True, "data": {"address": "budi@aivorymail.com", "imap_password": "app-pw"}}),
+            )
+            self.assertNotIn(secret, json.dumps(out))
+            # Mail 5xx, Mail 4xx (even one that quotes the password), network failure
+            for resp in (_resp(500), _resp(409, {"success": False, "error": "taken"}),
+                         _resp(400, {"success": False, "error": f"bad password {secret}"})):
+                with self.assertRaises(HTTPException) as cm:
+                    self._call(
+                        mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi", password=secret),
+                        {"user_id": "u1"}, resp=resp,
+                    )
+                self.assertNotIn(secret, str(cm.exception.detail))
+            with patch.object(mail_routes, "_connect", return_value=_Conn(state=(2, PLAN, None))), \
+                    patch.object(mail_routes, "_ensure_schema"), patch.dict("os.environ", ENV), \
+                    patch("httpx.request", side_effect=OSError("connection refused")):
+                with self.assertRaises(HTTPException):
+                    mail_routes.claim_address(mail_routes.ClaimRequest(local_part="budi", password=secret), {"user_id": "u1"})
+        self.assertNotIn(secret, "\n".join(logs.output))
 
     def test_claim_requires_live_plan(self):
         expired = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
         for state in ((0, None, None), (0, expired, None)):
             with self.assertRaises(HTTPException) as cm:
                 self._call(
-                    mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi"),
+                    mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi", password=PW),
                     {"user_id": "u1"}, conn=_Conn(state=state),
                 )
             self.assertEqual(cm.exception.status_code, 402)
@@ -271,7 +319,7 @@ class MailEndpoints(unittest.TestCase):
         for status, msg in ((409, "taken"), (400, "reserved"), (429, "slow down"), (403, "inactive")):
             with self.assertRaises(HTTPException) as cm:
                 self._call(
-                    mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi"),
+                    mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi", password=PW),
                     {"user_id": "u1"}, resp=_resp(status, {"success": False, "error": msg}),
                 )
             self.assertEqual((cm.exception.status_code, cm.exception.detail), (status, msg))
@@ -279,7 +327,7 @@ class MailEndpoints(unittest.TestCase):
     def test_claim_mail_down_is_503(self):
         with self.assertRaises(HTTPException) as cm:
             self._call(
-                mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi"),
+                mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi", password=PW),
                 {"user_id": "u1"}, resp=_resp(500),
             )
         self.assertEqual(cm.exception.status_code, 503)

@@ -11,7 +11,7 @@ the header `x-internal-token` (Mail's INTERNAL_TOKEN):
     PUT  {MAIL_API_URL}/v1/internal/accounts/{external_ref}
          {owner_email, max_mailboxes, status, expires_at}      (create or update)
     POST {MAIL_API_URL}/v1/internal/accounts/{external_ref}/claim
-         {local_part}                                          (-> 201 {id, address, imap_password})
+         {local_part, password}                                (-> 201 {id, address, imap_password})
 
 `external_ref` is our user id. Mail answers `{"success": true, "data": ...}` or
 `{"success": false, "error": "..."}` with a meaningful status (claim: 400
@@ -125,9 +125,13 @@ def put_account(user_id: str, owner_email: str, max_mailboxes: int, expires_at) 
     )
 
 
-def claim_mailbox(user_id: str, local_part: str) -> Any:
-    """Ask Mail to create `local_part@<default domain>` for this account."""
-    return _request("POST", "/claim", user_id, {"local_part": local_part})
+def claim_mailbox(user_id: str, local_part: str, password: str) -> Any:
+    """
+    Ask Mail to create `local_part@<default domain>` for this account, with the
+    password the customer chose. The password goes only in the request body; it
+    is never logged, stored or put in an error here.
+    """
+    return _request("POST", "/claim", user_id, {"local_part": local_part, "password": password})
 
 
 def check_availability(user_id: str, local_part: str) -> Any:

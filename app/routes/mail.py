@@ -2,7 +2,7 @@
 Aivory Mail, as the dashboard sees it.
 
     GET  /api/v1/mail/status   what the signed-in user has bought + addresses they own
-    POST /api/v1/mail/claim    {local_part} -> claim local_part@aivorymail.com
+    POST /api/v1/mail/claim    {local_part, password} -> claim local_part@aivorymail.com
     GET  /api/v1/mail/availability?local_part=  -> {available, message?}
 
 What was paid for is recorded in `billing.mail_entitlements` (written by the
@@ -20,6 +20,8 @@ means (domain migration, direct claims) are not reflected.
 import logging
 import re
 from datetime import datetime, timezone
+from typing import Any, Optional
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -160,38 +162,67 @@ def check_availability(local_part: str = "", payload: dict = Depends(current_pay
     return {"available": False, "message": message or "That address is not available."}
 
 
+PASSWORD_MIN = 8
+PASSWORD_MAX = 128
+
+
 class ClaimRequest(BaseModel):
     local_part: str
+    # Deliberately untyped: a typed field makes FastAPI's 422 echo the rejected
+    # value back, and this one is a password. It is checked by hand below.
+    password: Optional[Any] = None
+
+
+def _password_problem(password: Any, local_part: str) -> Optional[str]:
+    """Why `password` is unacceptable, or None. Never includes the password."""
+    if not isinstance(password, str) or not password:
+        return "Choose a password for this mailbox."
+    if len(password) < PASSWORD_MIN or len(password) > PASSWORD_MAX:
+        return f"The password must be {PASSWORD_MIN} to {PASSWORD_MAX} characters."
+    if not password.strip():
+        return "The password cannot be only spaces."
+    if password.strip().lower() in (local_part, f"{local_part}@aivorymail.com"):
+        return "The password cannot be the same as the address."
+    return None
 
 
 @router.post("/claim")
 def claim_address(body: ClaimRequest, payload: dict = Depends(current_payload)):
-    """Claim `local_part@aivorymail.com`. Needs a live Mail plan."""
+    """
+    Claim `local_part@aivorymail.com` with the customer's own password.
+    Needs a live Mail plan. The password is passed to Mail and nowhere else:
+    not logged, not stored, not in any response or error.
+    """
     user_id = _caller_id(payload)
     local_part = body.local_part.strip().lower()
     if not _LOCAL_PART.match(local_part):
-        raise HTTPException(
-            status_code=400,
-            detail=_BAD_NAME,
-        )
+        raise HTTPException(status_code=400, detail=_BAD_NAME)
+    problem = _password_problem(body.password, local_part)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
 
     state = _read_entitlement(user_id)
     if not state["plan_active"]:
         raise HTTPException(status_code=402, detail="An active Aivory Mail plan is required.")
 
     try:
-        result = mail_sync.claim_mailbox(user_id, local_part)
+        result = mail_sync.claim_mailbox(user_id, local_part, body.password)
     except mail_sync.MailRejected as e:
         # 400 invalid/reserved, 403 inactive, 404 no account yet, 409 taken or
-        # over quota, 429 throttled: relay Mail's status and message as is.
-        raise HTTPException(status_code=e.status, detail=e.detail)
+        # over quota, 429 throttled: relay Mail's status and message as is,
+        # unless it somehow quotes the password.
+        detail = e.detail
+        if isinstance(detail, str) and body.password in detail:
+            detail = "Mail rejected the request."
+        raise HTTPException(status_code=e.status, detail=detail)
     except mail_sync.MailUnavailable:
         raise HTTPException(status_code=503, detail="Mail service unavailable")
 
     address = result.get("address") if isinstance(result, dict) else None
     if address:
         _record_claim(user_id, address)
-    # `imap_password` is shown once by Mail; it is relayed and never logged here.
+    # Mail creates an IMAP app password for a password-backed mailbox and shows
+    # it once; it is relayed and never logged or stored here.
     return {
         "ok": True,
         "address": address,
