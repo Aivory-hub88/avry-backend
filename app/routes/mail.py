@@ -6,16 +6,19 @@ Aivory Mail, as the dashboard sees it.
 
 What was paid for is recorded in `billing.mail_entitlements` (written by the
 grant in entitlements.py). The mailbox itself lives in avry-mail; claims are
-forwarded to its internal tenant API (app/services/mail_sync.py), and Mail is
+forwarded to its internal account API (app/services/mail_sync.py), and Mail is
 the authority on quota, uniqueness and reserved names -- this route only
 authenticates the caller, checks they have a live plan, and relays.
+
+Mail has no internal read endpoint (its GET /v1/account needs a mailbox
+session), so the addresses shown by /status are the ones claimed through here,
+kept in `billing.mail_claims`. Addresses created or renamed in Mail by other
+means (domain migration, direct claims) are not reflected.
 """
 
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Optional
-
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
@@ -27,8 +30,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/mail", tags=["mail"])
 
-# Conservative shape check before anything is forwarded; Mail re-validates.
-_LOCAL_PART = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
+# Mail's shape (3-32 chars, a-z 0-9 . _ -, alphanumeric ends); Mail re-validates
+# and also refuses reserved names and `..`.
+_LOCAL_PART = re.compile(r"^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$")
 
 
 def _caller_id(payload: dict) -> str:
@@ -75,31 +79,49 @@ def _read_entitlement(user_id: str) -> dict:
     }
 
 
+def _read_claims(user_id: str) -> list:
+    conn = _connect()
+    try:
+        _ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT address FROM billing.mail_claims WHERE user_id = %s ORDER BY claimed_at",
+                (user_id,),
+            )
+            return [{"address": r[0]} for r in cur.fetchall()]
+    except Exception as e:
+        logger.error("Mail claims lookup failed for %s: %s", user_id, e)
+        raise HTTPException(status_code=503, detail="Entitlement service unavailable")
+    finally:
+        conn.close()
+
+
+def _record_claim(user_id: str, address: str) -> None:
+    """Best effort: Mail already created the mailbox, so never fail the claim over this."""
+    try:
+        conn = _connect()
+        try:
+            _ensure_schema(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO billing.mail_claims (address, user_id) VALUES (%s, %s) "
+                    "ON CONFLICT (address) DO NOTHING",
+                    (address, user_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.error("Could not record claimed address for %s: %s", user_id, e)
+
+
 @router.get("/status")
 def mail_status(payload: dict = Depends(current_payload)):
-    """Plan, quota and owned addresses. Quota is ours; addresses come from Mail.
-
-    If Mail can't be reached the paid state is still returned, with
-    `mailboxes: null` and `mail_service: "unavailable"`, so the page can show
-    what the user bought instead of failing as a whole.
-    """
+    """Plan, quota and the addresses claimed through the dashboard."""
     user_id = _caller_id(payload)
     state = _read_entitlement(user_id)
-
-    mailboxes: Optional[list] = None
-    service = "ok"
-    try:
-        tenant = mail_sync.get_tenant(user_id)
-        mailboxes = tenant.get("mailboxes", [])
-    except mail_sync.MailRejected as e:
-        if e.status == 404:
-            mailboxes = []  # no tenant yet: nothing bought, or not synced
-        else:
-            service = "unavailable"
-    except mail_sync.MailUnavailable:
-        service = "unavailable"
-
-    return {"ok": True, **state, "mailboxes": mailboxes, "mail_service": service}
+    mailboxes = _read_claims(user_id)
+    return {"ok": True, **state, "mailboxes": mailboxes, "used_mailboxes": len(mailboxes)}
 
 
 class ClaimRequest(BaseModel):
@@ -114,7 +136,7 @@ def claim_address(body: ClaimRequest, payload: dict = Depends(current_payload)):
     if not _LOCAL_PART.match(local_part):
         raise HTTPException(
             status_code=400,
-            detail="Use 1-64 letters, digits, dots, hyphens or underscores, starting and ending with a letter or digit.",
+            detail="Use 3-32 letters, digits, dots, hyphens or underscores, starting and ending with a letter or digit.",
         )
 
     state = _read_entitlement(user_id)
@@ -124,10 +146,18 @@ def claim_address(body: ClaimRequest, payload: dict = Depends(current_payload)):
     try:
         result = mail_sync.claim_mailbox(user_id, local_part)
     except mail_sync.MailRejected as e:
-        # 409 taken, 422/400 reserved or invalid, 403/402 over quota: relay as is.
-        detail = e.detail.get("detail", e.detail) if isinstance(e.detail, dict) else e.detail
-        raise HTTPException(status_code=e.status, detail=detail)
+        # 400 invalid/reserved, 403 inactive, 404 no account yet, 409 taken or
+        # over quota, 429 throttled: relay Mail's status and message as is.
+        raise HTTPException(status_code=e.status, detail=e.detail)
     except mail_sync.MailUnavailable:
         raise HTTPException(status_code=503, detail="Mail service unavailable")
 
-    return {"ok": True, "result": result}
+    address = result.get("address") if isinstance(result, dict) else None
+    if address:
+        _record_claim(user_id, address)
+    # `imap_password` is shown once by Mail; it is relayed and never logged here.
+    return {
+        "ok": True,
+        "address": address,
+        "imap_password": result.get("imap_password") if isinstance(result, dict) else None,
+    }

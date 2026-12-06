@@ -81,6 +81,7 @@ class MailGrantDb(unittest.TestCase):
 
         out, _ = self._grant("mail_extra_5", "o2")
         self.assertEqual(out["detail"]["max_mailboxes"], 20)
+        self.assertTrue(out["detail"]["mail_synced"])
         out, _ = self._grant("mail_extra_1", "o3")
         self.assertEqual(out["detail"]["max_mailboxes"], 21)
 
@@ -93,6 +94,13 @@ class MailGrantDb(unittest.TestCase):
         out, _ = self._grant("mail_assistant", "o4")
         self.assertEqual(self._row(), (6, True, True))
         self.assertEqual(self._grants(), 4)
+
+    def test_extras_before_plan_do_not_call_mail_then_go_out_with_the_plan(self):
+        out, req = self._grant("mail_extra_5", "o1")
+        req.assert_not_called()
+        self.assertEqual(self._row(), (5, None, False))
+        out, req = self._grant("mail_annual", "o2")
+        self.assertEqual(req.call_args.kwargs["json"]["max_mailboxes"], 20)
 
     def test_renewal_extends_from_expiry_not_from_now(self):
         self._grant("mail_annual", "o1")

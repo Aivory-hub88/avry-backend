@@ -26,8 +26,9 @@ Product -> effect, following the pricing page and credit_service.TIER_ALLOWANCES
     mail_annual   -> Aivory Mail plan: 15 mailboxes for 365 days
     mail_extra_1 / _5 / _10 -> +1 / +5 / +10 mailboxes on top
     mail_assistant -> Mail Assistant for 30 days (one subscription per team)
-    (Mail products are recorded here, then synced to avry-mail before the grant
-    commits; if Mail can't be reached the grant fails so payments retries.)
+    (Mail products are recorded here, then synced to avry-mail's account API
+    before the grant commits; if Mail can't be reached the grant fails so
+    payments retries.)
 """
 
 import json
@@ -123,6 +124,12 @@ CREATE TABLE IF NOT EXISTS billing.entitlement_grants (
 );
 CREATE INDEX IF NOT EXISTS entitlement_grants_user_idx
     ON billing.entitlement_grants (user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS billing.mail_claims (
+    address    TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL,
+    claimed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS mail_claims_user_idx ON billing.mail_claims (user_id);
 CREATE TABLE IF NOT EXISTS billing.mail_entitlements (
     user_id               TEXT PRIMARY KEY,
     extra_mailboxes       INTEGER NOT NULL DEFAULT 0,
@@ -218,6 +225,13 @@ def _grant_mail(cur, user_id: str, product: str) -> dict:
     commit, so a Mail failure rolls back the order's idempotency claim and the
     retry starts clean. The PUT carries absolute values, so a commit that fails
     after Mail accepted it is repaired by the same retry.
+
+    Mail's account has one expiry and one quota, so:
+      * the Mail PUT is only sent once a plan exists (`plan_expires_at` set);
+        extras bought first are stored here and go out with the plan. Sending
+        an account without an expiry would make it permanent.
+      * `mail_assistant` has no field in Mail (it is an assistant-service
+        entitlement), so it is recorded here only and makes no Mail call.
     """
     if product == "mail_annual":
         cur.execute(_MAIL_UPSERT_PLAN, (user_id, MAIL_PLAN_DAYS, MAIL_PLAN_DAYS))
@@ -229,15 +243,21 @@ def _grant_mail(cur, user_id: str, product: str) -> dict:
     extra, plan_expires_at, assistant_expires_at = cur.fetchone()
     max_mailboxes = MAIL_BASE_MAILBOXES + int(extra)
 
-    cur.execute("SELECT email FROM identity.users WHERE id = %s", (user_id,))
-    row = cur.fetchone()
-    name = (row[0] if row and row[0] else None) or user_id
-
-    mail_sync.put_tenant(user_id, name, max_mailboxes, plan_expires_at, assistant_expires_at)
+    synced = False
+    if product != "mail_assistant" and plan_expires_at is not None:
+        cur.execute("SELECT email FROM identity.users WHERE id = %s", (user_id,))
+        row = cur.fetchone()
+        owner_email = row[0] if row and row[0] else None
+        if not owner_email:
+            # Mail requires owner_email and retrying cannot invent one.
+            raise mail_sync.MailRejected(400, "user has no email address")
+        mail_sync.put_account(user_id, owner_email, max_mailboxes, plan_expires_at)
+        synced = True
     return {
         "max_mailboxes": max_mailboxes,
         "plan_expires_at": plan_expires_at.isoformat() if plan_expires_at else None,
         "assistant_expires_at": assistant_expires_at.isoformat() if assistant_expires_at else None,
+        "mail_synced": synced,
     }
 
 
