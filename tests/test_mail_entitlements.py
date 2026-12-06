@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""
+Aivory Mail grants and the dashboard endpoints. Postgres is replaced by a
+recording fake cursor and Mail by a patched `httpx.request`. Run via
+`python3 -m unittest discover -s tests -p test_mail_entitlements.py`.
+"""
+
+import datetime
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from fastapi import HTTPException  # noqa: E402
+
+import app.routes.entitlements as ent  # noqa: E402
+import app.routes.mail as mail_routes  # noqa: E402
+from app.services import mail_sync  # noqa: E402
+
+PLAN = datetime.datetime(2027, 12, 6, tzinfo=datetime.timezone.utc)
+ASST = datetime.datetime(2027, 1, 5, tzinfo=datetime.timezone.utc)
+
+
+class _Cursor:
+    def __init__(self, state=(0, None, None), claimed=True):
+        self.calls = []
+        self.rowcount = 1 if claimed else 0
+        self._next = None
+        self.state = state
+
+    def execute(self, sql, params=None):
+        sql = " ".join(sql.split())
+        self.calls.append((sql, params))
+        if sql.startswith("SELECT id FROM identity.users"):
+            self._next = ("u1",)
+        elif sql.startswith("SELECT email FROM identity.users"):
+            self._next = ("owner@example.com",)
+        elif "RETURNING extra_mailboxes" in sql:
+            self._next = self.state
+        elif sql.startswith("SELECT extra_mailboxes"):
+            self._next = self.state if self.state != (0, None, None) else None
+        else:
+            self._next = None
+
+    def fetchone(self):
+        return self._next
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _Conn:
+    def __init__(self, **kw):
+        self.cur = _Cursor(**kw)
+        self.committed = False
+        self.rolled_back = False
+
+    def cursor(self):
+        return self.cur
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        self.rolled_back = True
+
+    def close(self):
+        pass
+
+
+def _resp(status=200, body=None):
+    r = MagicMock()
+    r.status_code = status
+    r.content = b"{}"
+    r.json.return_value = body if body is not None else {}
+    r.text = str(body)
+    return r
+
+
+ENV = {"MAIL_API_URL": "https://mail.test/", "MAIL_INTERNAL_TOKEN": "s3cret"}
+
+
+def _grant(product, conn=None, resp=None, order="o1", env=ENV):
+    conn = conn or _Conn(state=(0, PLAN, None))
+    with patch.object(ent, "_connect", return_value=conn), patch.object(ent, "_ensure_schema"), \
+            patch.dict("os.environ", env, clear=False), \
+            patch("httpx.request", return_value=resp or _resp()) as req:
+        out = ent.grant_entitlement(ent.GrantRequest(user_id="u1", product=product, order_id=order))
+    return out, conn, req
+
+
+class MailGrant(unittest.TestCase):
+    def test_annual_grants_15_mailboxes_for_365_days_and_syncs_mail(self):
+        out, conn, req = _grant("mail_annual")
+        sql, params = [c for c in conn.cur.calls if "billing.mail_entitlements" in c[0]][0]
+        self.assertEqual(params[1:], (365, 365))
+        self.assertTrue(conn.committed)
+        (method, url), kw = req.call_args
+        self.assertEqual((method, url), ("PUT", "https://mail.test/v1/internal/tenants/u1"))
+        self.assertEqual(kw["headers"], {"X-Internal-Token": "s3cret"})
+        self.assertEqual(
+            kw["json"],
+            {"name": "owner@example.com", "max_mailboxes": 15,
+             "plan_expires_at": PLAN.isoformat(), "assistant_expires_at": None},
+        )
+        self.assertEqual(out["detail"]["max_mailboxes"], 15)
+
+    def test_extras_add_to_quota(self):
+        for product, n in (("mail_extra_1", 1), ("mail_extra_5", 5), ("mail_extra_10", 10)):
+            out, conn, req = _grant(product, conn=_Conn(state=(n, PLAN, None)))
+            sql, params = [c for c in conn.cur.calls if "billing.mail_entitlements" in c[0]][0]
+            self.assertEqual(params[1:], (n, n))
+            self.assertEqual(req.call_args.kwargs["json"]["max_mailboxes"], 15 + n)
+
+    def test_assistant_is_30_days_and_leaves_quota(self):
+        out, conn, req = _grant("mail_assistant", conn=_Conn(state=(0, PLAN, ASST)))
+        sql, params = [c for c in conn.cur.calls if "billing.mail_entitlements" in c[0]][0]
+        self.assertEqual(params[1:], (30, 30))
+        self.assertEqual(req.call_args.kwargs["json"]["assistant_expires_at"], ASST.isoformat())
+
+    def test_mail_down_fails_grant_and_rolls_back_the_claim(self):
+        with self.assertRaises(HTTPException) as cm:
+            _grant("mail_annual", resp=_resp(503))
+        self.assertEqual(cm.exception.status_code, 503)
+
+    def test_failure_is_not_committed(self):
+        conn = _Conn(state=(0, PLAN, None))
+        with self.assertRaises(HTTPException):
+            _grant("mail_annual", conn=conn, resp=_resp(500))
+        self.assertFalse(conn.committed)
+        self.assertTrue(conn.rolled_back)
+
+    def test_network_error_fails_grant(self):
+        conn = _Conn(state=(0, PLAN, None))
+        with patch.object(ent, "_connect", return_value=conn), patch.object(ent, "_ensure_schema"), \
+                patch.dict("os.environ", ENV), patch("httpx.request", side_effect=OSError("boom")):
+            with self.assertRaises(HTTPException) as cm:
+                ent.grant_entitlement(ent.GrantRequest(user_id="u1", product="mail_annual", order_id="o"))
+        self.assertEqual(cm.exception.status_code, 503)
+        self.assertFalse(conn.committed)
+
+    def test_mail_4xx_fails_grant_as_502(self):
+        with self.assertRaises(HTTPException) as cm:
+            _grant("mail_annual", resp=_resp(422, {"detail": "bad"}))
+        self.assertEqual(cm.exception.status_code, 502)
+
+    def test_unconfigured_mail_fails_grant(self):
+        conn = _Conn(state=(0, PLAN, None))
+        with patch.object(ent, "_connect", return_value=conn), patch.object(ent, "_ensure_schema"), \
+                patch.dict("os.environ", {"MAIL_API_URL": "", "MAIL_INTERNAL_TOKEN": ""}), \
+                patch("httpx.request") as req:
+            with self.assertRaises(HTTPException) as cm:
+                ent.grant_entitlement(ent.GrantRequest(user_id="u1", product="mail_annual", order_id="o"))
+        self.assertEqual(cm.exception.status_code, 503)
+        req.assert_not_called()
+        self.assertFalse(conn.committed)
+
+    def test_replayed_order_does_not_touch_mail_again(self):
+        conn = _Conn(claimed=False)
+        out, conn, req = _grant("mail_annual", conn=conn)
+        self.assertTrue(out["already_granted"])
+        req.assert_not_called()
+        self.assertFalse([c for c in conn.cur.calls if "billing.mail_entitlements" in c[0]])
+
+    def test_unknown_mail_product_is_still_rejected(self):
+        with self.assertRaises(HTTPException) as cm:
+            ent.grant_entitlement(ent.GrantRequest(user_id="u1", product="mail_extra_2", order_id="o"))
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_ids_match_payments_catalogue(self):
+        self.assertEqual(
+            ent.MAIL_PRODUCTS,
+            {"mail_annual", "mail_extra_1", "mail_extra_5", "mail_extra_10", "mail_assistant"},
+        )
+
+
+class MailEndpoints(unittest.TestCase):
+    def _call(self, fn, *a, conn=None, resp=None, **kw):
+        conn = conn or _Conn(state=(2, PLAN, None))
+        with patch.object(mail_routes, "_connect", return_value=conn), \
+                patch.object(mail_routes, "_ensure_schema"), patch.dict("os.environ", ENV), \
+                patch("httpx.request", return_value=resp or _resp()) as req:
+            out = fn(*a, **kw)
+        return out, req
+
+    def test_status_combines_quota_and_addresses(self):
+        out, req = self._call(
+            mail_routes.mail_status, {"user_id": "u1"},
+            resp=_resp(200, {"mailboxes": [{"address": "a@aivorymail.com"}]}),
+        )
+        self.assertTrue(out["plan_active"])
+        self.assertEqual(out["max_mailboxes"], 17)
+        self.assertEqual(out["mailboxes"], [{"address": "a@aivorymail.com"}])
+        self.assertEqual(out["mail_service"], "ok")
+
+    def test_status_without_purchase_is_empty(self):
+        out, _ = self._call(
+            mail_routes.mail_status, {"user_id": "u1"},
+            conn=_Conn(state=(0, None, None)), resp=_resp(404, {"detail": "no tenant"}),
+        )
+        self.assertFalse(out["plan_active"])
+        self.assertEqual(out["max_mailboxes"], 0)
+        self.assertEqual(out["mailboxes"], [])
+
+    def test_status_survives_mail_outage(self):
+        out, _ = self._call(mail_routes.mail_status, {"user_id": "u1"}, resp=_resp(503))
+        self.assertEqual(out["mail_service"], "unavailable")
+        self.assertIsNone(out["mailboxes"])
+        self.assertTrue(out["plan_active"])
+
+    def test_claim_forwards_normalised_local_part(self):
+        out, req = self._call(
+            mail_routes.claim_address, mail_routes.ClaimRequest(local_part="  Budi.S "),
+            {"user_id": "u1"}, resp=_resp(201, {"address": "budi.s@aivorymail.com"}),
+        )
+        (method, url), kw = req.call_args
+        self.assertEqual((method, url), ("POST", "https://mail.test/v1/internal/tenants/u1/mailboxes"))
+        self.assertEqual(kw["json"], {"local_part": "budi.s"})
+        self.assertTrue(out["ok"])
+
+    def test_claim_rejects_bad_names_before_calling_mail(self):
+        for bad in ("", "a b", "x@y", "-lead", "trail.", "a" * 70):
+            with self.assertRaises(HTTPException) as cm:
+                self._call(mail_routes.claim_address, mail_routes.ClaimRequest(local_part=bad), {"user_id": "u1"})
+            self.assertEqual(cm.exception.status_code, 400, bad)
+
+    def test_claim_requires_live_plan(self):
+        expired = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+        for state in ((0, None, None), (0, expired, None)):
+            with self.assertRaises(HTTPException) as cm:
+                self._call(
+                    mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi"),
+                    {"user_id": "u1"}, conn=_Conn(state=state),
+                )
+            self.assertEqual(cm.exception.status_code, 402)
+
+    def test_claim_relays_mail_conflict(self):
+        with self.assertRaises(HTTPException) as cm:
+            self._call(
+                mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi"),
+                {"user_id": "u1"}, resp=_resp(409, {"detail": "taken"}),
+            )
+        self.assertEqual((cm.exception.status_code, cm.exception.detail), (409, "taken"))
+
+    def test_claim_mail_down_is_503(self):
+        with self.assertRaises(HTTPException) as cm:
+            self._call(
+                mail_routes.claim_address, mail_routes.ClaimRequest(local_part="budi"),
+                {"user_id": "u1"}, resp=_resp(500),
+            )
+        self.assertEqual(cm.exception.status_code, 503)
+
+    def test_user_id_comes_from_token_not_body(self):
+        with self.assertRaises(HTTPException) as cm:
+            mail_routes._caller_id({})
+        self.assertEqual(cm.exception.status_code, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

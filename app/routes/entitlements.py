@@ -23,6 +23,11 @@ Product -> effect, following the pricing page and credit_service.TIER_ALLOWANCES
     ai_fullstack  -> features 'snapshot' + 'blueprint', plus 1 month of tier 'business'
     ai_starter    -> features 'snapshot' + 'blueprint', plus 1 month of tier 'operational'
     credits_<n>   -> +n credits on top of the current balance
+    mail_annual   -> Aivory Mail plan: 15 mailboxes for 365 days
+    mail_extra_1 / _5 / _10 -> +1 / +5 / +10 mailboxes on top
+    mail_assistant -> Mail Assistant for 30 days (one subscription per team)
+    (Mail products are recorded here, then synced to avry-mail before the grant
+    commits; if Mail can't be reached the grant fails so payments retries.)
 """
 
 import json
@@ -35,7 +40,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.routes.deps import current_payload
-from app.services import access, credit_service, feature_uses
+from app.services import access, credit_service, feature_uses, mail_sync
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +93,15 @@ BUNDLE_BONUS_TIER = {
     "full_stack": "business",
 }
 
+# Aivory Mail. Ids and prices live in avry-payments' pricing.py; keep in step.
+MAIL_BASE_MAILBOXES = 15
+MAIL_PLAN_DAYS = 365
+MAIL_ASSISTANT_DAYS = 30
+MAIL_PRODUCTS = frozenset(
+    {"mail_annual", "mail_extra_1", "mail_extra_5", "mail_extra_10", "mail_assistant"}
+)
+MAIL_EXTRA_MAILBOXES = {"mail_extra_1": 1, "mail_extra_5": 5, "mail_extra_10": 10}
+
 SUBSCRIPTION_DAYS = 31
 ANNUAL_SUBSCRIPTION_DAYS = 365
 ANNUAL_PRODUCTS = frozenset({"operational_annual", "business_annual"})
@@ -109,6 +123,45 @@ CREATE TABLE IF NOT EXISTS billing.entitlement_grants (
 );
 CREATE INDEX IF NOT EXISTS entitlement_grants_user_idx
     ON billing.entitlement_grants (user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS billing.mail_entitlements (
+    user_id               TEXT PRIMARY KEY,
+    extra_mailboxes       INTEGER NOT NULL DEFAULT 0,
+    plan_expires_at       TIMESTAMPTZ,
+    assistant_expires_at  TIMESTAMPTZ,
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+# One statement per Mail product. Each returns the user's resulting state so the
+# value synced to Mail is exactly what was stored. The upsert row-locks the
+# user's entitlement until commit, so two concurrent grants for one user queue.
+_MAIL_UPSERT_PLAN = """
+    INSERT INTO billing.mail_entitlements (user_id, plan_expires_at, updated_at)
+    VALUES (%s, now() + make_interval(days => %s), now())
+    ON CONFLICT (user_id) DO UPDATE
+       SET plan_expires_at = GREATEST(
+               COALESCE(billing.mail_entitlements.plan_expires_at, now()), now()
+           ) + make_interval(days => %s),
+           updated_at = now()
+    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at
+"""
+_MAIL_UPSERT_EXTRA = """
+    INSERT INTO billing.mail_entitlements (user_id, extra_mailboxes, updated_at)
+    VALUES (%s, %s, now())
+    ON CONFLICT (user_id) DO UPDATE
+       SET extra_mailboxes = billing.mail_entitlements.extra_mailboxes + %s,
+           updated_at = now()
+    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at
+"""
+_MAIL_UPSERT_ASSISTANT = """
+    INSERT INTO billing.mail_entitlements (user_id, assistant_expires_at, updated_at)
+    VALUES (%s, now() + make_interval(days => %s), now())
+    ON CONFLICT (user_id) DO UPDATE
+       SET assistant_expires_at = GREATEST(
+               COALESCE(billing.mail_entitlements.assistant_expires_at, now()), now()
+           ) + make_interval(days => %s),
+           updated_at = now()
+    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at
 """
 
 
@@ -157,6 +210,37 @@ def _credits_for(product: str) -> Optional[int]:
         return None
 
 
+def _grant_mail(cur, user_id: str, product: str) -> dict:
+    """
+    Record a Mail purchase and push the resulting quota to avry-mail.
+
+    Runs inside the grant's open transaction: the Mail PUT happens before the
+    commit, so a Mail failure rolls back the order's idempotency claim and the
+    retry starts clean. The PUT carries absolute values, so a commit that fails
+    after Mail accepted it is repaired by the same retry.
+    """
+    if product == "mail_annual":
+        cur.execute(_MAIL_UPSERT_PLAN, (user_id, MAIL_PLAN_DAYS, MAIL_PLAN_DAYS))
+    elif product in MAIL_EXTRA_MAILBOXES:
+        n = MAIL_EXTRA_MAILBOXES[product]
+        cur.execute(_MAIL_UPSERT_EXTRA, (user_id, n, n))
+    else:  # mail_assistant
+        cur.execute(_MAIL_UPSERT_ASSISTANT, (user_id, MAIL_ASSISTANT_DAYS, MAIL_ASSISTANT_DAYS))
+    extra, plan_expires_at, assistant_expires_at = cur.fetchone()
+    max_mailboxes = MAIL_BASE_MAILBOXES + int(extra)
+
+    cur.execute("SELECT email FROM identity.users WHERE id = %s", (user_id,))
+    row = cur.fetchone()
+    name = (row[0] if row and row[0] else None) or user_id
+
+    mail_sync.put_tenant(user_id, name, max_mailboxes, plan_expires_at, assistant_expires_at)
+    return {
+        "max_mailboxes": max_mailboxes,
+        "plan_expires_at": plan_expires_at.isoformat() if plan_expires_at else None,
+        "assistant_expires_at": assistant_expires_at.isoformat() if assistant_expires_at else None,
+    }
+
+
 @router.post("/internal/grant", dependencies=[Depends(require_internal_token)])
 def grant_entitlement(body: GrantRequest):
     """
@@ -168,7 +252,12 @@ def grant_entitlement(body: GrantRequest):
     product = body.product
     credits = _credits_for(product)
 
-    if product not in TIER_PRODUCTS and product not in FEATURE_PRODUCTS and credits is None:
+    if (
+        product not in TIER_PRODUCTS
+        and product not in FEATURE_PRODUCTS
+        and product not in MAIL_PRODUCTS
+        and credits is None
+    ):
         # Wallet top-ups stay inside avry-payments; anything else is unknown and
         # must not silently succeed.
         raise HTTPException(status_code=400, detail=f"No entitlement mapping for '{product}'")
@@ -226,6 +315,9 @@ def grant_entitlement(body: GrantRequest):
                     (body.user_id,),
                 )
                 detail.update({"tier": row[0], "expires_at": row[1].isoformat()})
+
+            elif product in MAIL_PRODUCTS:
+                detail.update(_grant_mail(cur, body.user_id, product))
 
             elif product in FEATURE_PRODUCTS:
                 features = list(FEATURE_PRODUCTS[product])
@@ -300,7 +392,20 @@ def grant_entitlement(body: GrantRequest):
         # Commit the tier/feature change together with the idempotency claim.
         conn.commit()
     except HTTPException:
+        conn.rollback()
         raise
+    except mail_sync.MailUnavailable as e:
+        # Nothing was committed (claim included), so payments' retry re-applies
+        # the whole grant and re-syncs Mail.
+        conn.rollback()
+        logger.error("Mail sync failed for order %s: %s", body.order_id, e)
+        raise HTTPException(status_code=503, detail="Mail service unavailable")
+    except mail_sync.MailRejected as e:
+        # A 4xx from Mail will not fix itself; fail loudly (payments marks the
+        # order paid_grant_failed) rather than pretending the quota is applied.
+        conn.rollback()
+        logger.error("Mail rejected tenant sync for order %s: %s", body.order_id, e)
+        raise HTTPException(status_code=502, detail="Mail service rejected the grant")
     except Exception as e:
         conn.rollback()
         logger.error("Entitlement grant failed for order %s: %s", body.order_id, e)

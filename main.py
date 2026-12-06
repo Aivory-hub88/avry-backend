@@ -322,6 +322,13 @@ except Exception as e:
 # actually landed an entitlement. Required for Policy B (subscription lapse,
 # app/services/account_cleanup.py) to ever have real data to act on.
 try:
+    from app.routes.mail import router as mail_router
+    app.include_router(mail_router)
+    print("[OK] Mail routes registered")
+except Exception as e:
+    print(f"[!] Mail routes failed: {e}")
+
+try:
     from app.routes.entitlements import router as entitlements_router
     app.include_router(entitlements_router)
     print("[OK] Entitlements routes registered")
