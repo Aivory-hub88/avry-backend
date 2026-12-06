@@ -3,6 +3,7 @@ Aivory Mail, as the dashboard sees it.
 
     GET  /api/v1/mail/status   what the signed-in user has bought + addresses they own
     POST /api/v1/mail/claim    {local_part} -> claim local_part@aivorymail.com
+    GET  /api/v1/mail/availability?local_part=  -> {available, message?}
 
 What was paid for is recorded in `billing.mail_entitlements` (written by the
 grant in entitlements.py). The mailbox itself lives in avry-mail; claims are
@@ -33,6 +34,9 @@ router = APIRouter(prefix="/api/v1/mail", tags=["mail"])
 # Mail's shape (3-32 chars, a-z 0-9 . _ -, alphanumeric ends); Mail re-validates
 # and also refuses reserved names and `..`.
 _LOCAL_PART = re.compile(r"^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$")
+
+
+_BAD_NAME = "Use 3-32 letters, digits, dots, hyphens or underscores, starting and ending with a letter or digit."
 
 
 def _caller_id(payload: dict) -> str:
@@ -124,6 +128,38 @@ def mail_status(payload: dict = Depends(current_payload)):
     return {"ok": True, **state, "mailboxes": mailboxes, "used_mailboxes": len(mailboxes)}
 
 
+@router.get("/availability")
+def check_availability(local_part: str = "", payload: dict = Depends(current_payload)):
+    """
+    Can `local_part` be claimed? `{available: true}` or `{available: false, message}`.
+
+    Needs Mail PR #86 deployed (until then Mail answers 404 and this is a 503).
+    Claims nothing and uses no seat.
+    """
+    user_id = _caller_id(payload)
+    name = local_part.strip().lower()
+    if not _LOCAL_PART.match(name):
+        return {"available": False, "message": _BAD_NAME}
+
+    if not _read_entitlement(user_id)["plan_active"]:
+        raise HTTPException(status_code=402, detail="An active Aivory Mail plan is required.")
+
+    try:
+        result = mail_sync.check_availability(user_id, name)
+    except mail_sync.MailRejected as e:
+        if e.status == 404:
+            # Mail has no such route (#86 not deployed) or no account yet.
+            raise HTTPException(status_code=503, detail="Mail service unavailable")
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    except mail_sync.MailUnavailable:
+        raise HTTPException(status_code=503, detail="Mail service unavailable")
+
+    if isinstance(result, dict) and result.get("available") is True:
+        return {"available": True}
+    message = result.get("error") if isinstance(result, dict) else None
+    return {"available": False, "message": message or "That address is not available."}
+
+
 class ClaimRequest(BaseModel):
     local_part: str
 
@@ -136,7 +172,7 @@ def claim_address(body: ClaimRequest, payload: dict = Depends(current_payload)):
     if not _LOCAL_PART.match(local_part):
         raise HTTPException(
             status_code=400,
-            detail="Use 3-32 letters, digits, dots, hyphens or underscores, starting and ending with a letter or digit.",
+            detail=_BAD_NAME,
         )
 
     state = _read_entitlement(user_id)

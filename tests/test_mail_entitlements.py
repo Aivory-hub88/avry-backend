@@ -284,6 +284,39 @@ class MailEndpoints(unittest.TestCase):
             )
         self.assertEqual(cm.exception.status_code, 503)
 
+    def test_availability_available(self):
+        out, req, _ = self._call(
+            mail_routes.check_availability, "  Budi ", {"user_id": "u1"},
+            resp=_resp(200, {"success": True, "data": {"available": True, "address": "budi@aivorymail.com"}}),
+        )
+        self.assertEqual(out, {"available": True})
+        (method, url), kw = req.call_args
+        self.assertEqual((method, url), ("GET", "https://mail.test/v1/internal/accounts/u1/availability"))
+        self.assertEqual(kw["params"], {"local_part": "budi"})
+        self.assertEqual(kw["headers"], {"x-internal-token": "s3cret"})
+
+    def test_availability_taken_returns_mails_message(self):
+        out, _, _ = self._call(
+            mail_routes.check_availability, "budi", {"user_id": "u1"},
+            resp=_resp(200, {"success": True, "data": {"available": False, "code": "taken", "error": "That address is taken."}}),
+        )
+        self.assertEqual(out, {"available": False, "message": "That address is taken."})
+
+    def test_availability_bad_shape_does_not_call_mail(self):
+        out, req, _ = self._call(mail_routes.check_availability, "a b", {"user_id": "u1"})
+        self.assertFalse(out["available"])
+        self.assertTrue(out["message"])
+        req.assert_not_called()
+
+    def test_availability_needs_plan_and_maps_mail_outage_and_missing_route(self):
+        with self.assertRaises(HTTPException) as cm:
+            self._call(mail_routes.check_availability, "budi", {"user_id": "u1"}, conn=_Conn(state=(0, None, None)))
+        self.assertEqual(cm.exception.status_code, 402)
+        for status in (404, 500):
+            with self.assertRaises(HTTPException) as cm:
+                self._call(mail_routes.check_availability, "budi", {"user_id": "u1"}, resp=_resp(status))
+            self.assertEqual(cm.exception.status_code, 503, status)
+
     def test_user_id_comes_from_token_not_body(self):
         with self.assertRaises(HTTPException) as cm:
             mail_routes._caller_id({})

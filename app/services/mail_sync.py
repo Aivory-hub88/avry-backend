@@ -6,6 +6,8 @@ avry-backend owns what a customer has paid for; avry-mail enforces it. This
 module is the only place that talks to Mail's internal account API, all with
 the header `x-internal-token` (Mail's INTERNAL_TOKEN):
 
+    GET  {MAIL_API_URL}/v1/internal/accounts/{external_ref}/availability?local_part=
+         (AVRY-Mail PR #86)                                    (-> {available, address?, code?, error?})
     PUT  {MAIL_API_URL}/v1/internal/accounts/{external_ref}
          {owner_email, max_mailboxes, status, expires_at}      (create or update)
     POST {MAIL_API_URL}/v1/internal/accounts/{external_ref}/claim
@@ -72,7 +74,13 @@ def _error_text(response) -> str:
     return (response.text or "")[:300]
 
 
-def _request(method: str, path_suffix: str, external_ref: str, json_body: Optional[dict]) -> Any:
+def _request(
+    method: str,
+    path_suffix: str,
+    external_ref: str,
+    json_body: Optional[dict],
+    params: Optional[dict] = None,
+) -> Any:
     base, token = _config()
     url = _account_url(base, external_ref) + path_suffix
     try:
@@ -80,6 +88,7 @@ def _request(method: str, path_suffix: str, external_ref: str, json_body: Option
             method,
             url,
             json=json_body,
+            params=params,
             headers={"x-internal-token": token},
             timeout=MAIL_TIMEOUT_SECONDS,
         )
@@ -119,3 +128,11 @@ def put_account(user_id: str, owner_email: str, max_mailboxes: int, expires_at) 
 def claim_mailbox(user_id: str, local_part: str) -> Any:
     """Ask Mail to create `local_part@<default domain>` for this account."""
     return _request("POST", "/claim", user_id, {"local_part": local_part})
+
+
+def check_availability(user_id: str, local_part: str) -> Any:
+    """
+    Whether `local_part` can be claimed (Mail PR #86), without claiming it.
+    Returns Mail's data: `{available, address?, code?, error?}`.
+    """
+    return _request("GET", "/availability", user_id, None, params={"local_part": local_part})
