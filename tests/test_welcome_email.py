@@ -41,6 +41,12 @@ class WelcomeEmailTest(unittest.TestCase):
         self.assertIn("07.12.2027", html)
         self.assertIn("https://mail.aivory.uk/inbox", html)
 
+    def test_narrow_screens_do_not_split_words(self):
+        _, html, _ = welcome_email.mail("hello@aivorymail.com", "07.12.2026", "07.12.2027")
+        self.assertIn("hello@<wbr>aivorymail.com", html)
+        self.assertIn("white-space:nowrap", html)
+        self.assertNotIn("break-all", html)
+
     def test_user_values_are_escaped(self):
         _, html, _ = welcome_email.aivory('"><script>@x.co', "07.12.2026")
         self.assertNotIn("<script>", html)
