@@ -57,8 +57,12 @@ async def send_email(
         if reply_to:
             message["Reply-To"] = reply_to
         # PNGs the HTML refers to as cid:<name>, so no mail client has to fetch them.
+        # The filename matters: Aivory Mail only keeps parts that have one.
         for name, data in (inline or {}).items():
-            message.get_payload()[1].add_related(data, "image", "png", cid=f"<{name}>")
+            message.get_payload()[1].add_related(
+                data, "image", "png", cid=f"<{name}>",
+                disposition="inline", filename=f"{name}.png",
+            )
 
         # 587 is STARTTLS, 465 is implicit TLS. Getting this backwards hangs
         # the connection until the timeout rather than failing cleanly.

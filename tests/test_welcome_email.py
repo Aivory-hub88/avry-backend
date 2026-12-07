@@ -28,6 +28,7 @@ class WelcomeEmailTest(unittest.TestCase):
         self.assertEqual(msg["Reply-To"], "hello@aivory.uk")
         parts = self._parts(msg)
         self.assertEqual(parts["image/png"]["Content-ID"], "<logo>")
+        self.assertEqual(parts["image/png"].get_filename(), "logo.png")
         html = parts["text/html"].get_payload(decode=True).decode()
         self.assertIn("cid:logo", html)
         self.assertIn("https://aivory.uk/free-diagnostic", html)
