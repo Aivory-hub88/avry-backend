@@ -21,6 +21,8 @@ REPLY_TO = "hello@aivory.uk"
 
 SANS = "'Helvetica Neue',Helvetica,Arial,sans-serif"
 MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"
+# Mail readers (ours included) let any cell break inside a word; labels and dates must not.
+WHOLE_WORDS = "word-break:normal;overflow-wrap:normal"
 INK, PAPER, GROUND, GREY, SIGNAL = "#0d0d0d", "#ffffff", "#efefee", "#77756e", "#ff4a1c"
 
 _C128 = (
@@ -38,13 +40,18 @@ def _esc(value):
     return _html.escape(str(value or ""), quote=True)
 
 
+def _address(value):
+    """An address that does not fit its line breaks after the @ first."""
+    return _esc(value).replace("@", "@<wbr>")
+
+
 def _table(inner, extra=""):
     return f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"{extra}>{inner}</table>'
 
 
 def _micro(text, color=GREY):
     return (f'<div style="font-family:{MONO};font-size:10px;line-height:15px;letter-spacing:.12em;'
-            f'text-transform:uppercase;color:{color}">{text}</div>')
+            f'text-transform:uppercase;color:{color};{WHOLE_WORDS}">{text}</div>')
 
 
 def _cell(w, h, color):
@@ -80,14 +87,14 @@ def _rule(px):
 
 def _meta(items):
     cells = "".join(
-        f'<td width="33%" valign="top" style="padding:10px 12px 16px 0">{_micro(n)}'
-        f'<div style="font-family:{SANS};font-size:15px;line-height:20px;font-weight:700;color:{INK};margin-top:4px">{v}</div></td>'
+        f'<td width="33%" valign="top" style="padding:10px 8px 16px 0">{_micro(n)}'
+        f'<div style="font-family:{SANS};font-size:15px;line-height:20px;font-weight:700;color:{INK};margin-top:4px;white-space:nowrap">{v}</div></td>'
         for n, v in items)
     return _table(_rule(4) + f"<tr>{cells}</tr>" + _rule(1), ' style="margin-top:16px"')
 
 
 def _headline(word):
-    return (f'<div style="font-family:{SANS};font-size:64px;line-height:68px;font-weight:700;letter-spacing:-.055em;'
+    return (f'<div style="font-family:{SANS};font-size:64px;font-size:min(64px,15vw);line-height:68px;font-weight:700;letter-spacing:-.055em;'
             f'color:{INK};margin:26px 0 0 -4px">{word}<span style="color:{SIGNAL}">.</span></div>')
 
 
@@ -100,7 +107,7 @@ def _block(label, big, size, small):
         f'<tr><td valign="top" style="padding:18px 0 0 20px;background:{INK}">{_micro(label, "#a9a79f")}</td>'
         f'<td valign="top" align="right" style="padding:10px 16px 0 0;background:{INK};font-family:{SANS};font-size:40px;line-height:40px;color:{SIGNAL}">&#10033;</td></tr>'
         f'<tr><td colspan="2" style="padding:0 20px 18px;background:{INK}">'
-        f'<div style="font-family:{SANS};font-size:{size}px;line-height:{size + 8}px;font-weight:700;letter-spacing:-.02em;color:#ffffff;word-break:break-all">{big}</div>'
+        f'<div style="font-family:{SANS};font-size:{size}px;line-height:{size + 8}px;font-weight:700;letter-spacing:-.02em;color:#ffffff;word-break:normal;overflow-wrap:anywhere">{big}</div>'
         f'{_micro(small, "#a9a79f")}</td></tr>', f' bgcolor="{INK}"')
 
 
@@ -133,8 +140,8 @@ def _shell(logo_w, logo_h, logo_alt, kind, ref, body):
     cross = lambda a: f'<td align="{a}" style="font-family:{MONO};font-size:14px;line-height:14px;color:{INK}">+</td>'
     marks = _table(f'<tr>{cross("left")}{cross("right")}</tr>')
     head = _table(
-        f'<tr><td valign="bottom"><img src="cid:logo" width="{logo_w}" height="{logo_h}" alt="{logo_alt}" style="display:block;border:0;font-family:{SANS};font-size:18px;font-weight:700;color:{INK}"></td>'
-        f'<td valign="bottom" align="right">{_micro(kind, INK)}{_micro(ref)}</td></tr>')
+        f'<tr><td valign="bottom" style="padding-right:12px"><img src="cid:logo" width="{logo_w}" height="{logo_h}" alt="{logo_alt}" style="display:block;border:0;width:100%;max-width:{logo_w}px;height:auto;font-family:{SANS};font-size:18px;font-weight:700;color:{INK}"></td>'
+        f'<td valign="bottom" align="right" style="white-space:nowrap">{_micro(kind, INK)}{_micro(ref)}</td></tr>')
     return (
         '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
         '<meta name="color-scheme" content="light only"></head>'
@@ -159,7 +166,7 @@ def aivory(email, date):
         _meta([("01 Joined", _esc(date)), ("02 Account", "Free"), ("03 Status", f'<span style="color:{SIGNAL}">&#9632;</span> Active')])
         + _headline("Welcome")
         + _lead("The simpler way to run your business with AI starts with knowing where it fits.")
-        + _block("Your sign-in", _esc(email), 22, "aivory.uk/dashboard")
+        + _block("Your sign-in", _address(email), 22, "aivory.uk/dashboard")
         + _steps("How it goes", steps)
         + _button("Start the free diagnostic", "https://aivory.uk/free-diagnostic")
         + f'<div style="font-family:{SANS};font-size:13px;line-height:19px;margin-top:14px"><a href="https://aivory.uk/dashboard" style="color:{INK}">Or open your dashboard</a></div>'
@@ -188,13 +195,13 @@ def mail(address, date, until):
         _meta([("01 Opened", _esc(date)), ("02 Paid until", _esc(until)), ("03 Status", f'<span style="color:{SIGNAL}">&#9632;</span> Live')])
         + _headline("Hello")
         + _lead("Your mailbox is ready. Private email for your team, without the per-seat tax.")
-        + _block("Your address", _esc(address), 26, "Aivory Mail &#183; 15 mailboxes")
+        + _block("Your address", _address(address), 26, "Aivory Mail &#183; 15 mailboxes")
         + _steps("First three things", steps)
         + _button("Open Aivory Mail", "https://mail.aivory.uk/inbox")
         + f'<div style="margin-top:28px;padding-bottom:8px">{_micro("Use it in a mail app", INK)}</div>'
         + _table(rows + _rule(4))
         + f'<div style="margin-top:22px">{_barcode(address)}'
-        + f'<div style="font-family:{MONO};font-size:12px;line-height:18px;letter-spacing:.14em;color:{INK};margin-top:6px;word-break:break-all">{_esc(address)}</div>'
+        + f'<div style="font-family:{MONO};font-size:12px;line-height:18px;letter-spacing:.14em;color:{INK};margin-top:6px;word-break:normal;overflow-wrap:anywhere">{_address(address)}</div>'
         + _micro("Code 128 &#183; your address") + "</div>"
         + _ruler()
         + _footer("From", 'Aivory Mail<br><a href="https://mail.aivory.uk" style="color:#77756e">mail.aivory.uk</a>'))
