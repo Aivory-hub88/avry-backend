@@ -22,12 +22,12 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.routes.deps import current_payload
 from app.routes.entitlements import MAIL_BASE_MAILBOXES, _connect, _ensure_schema
-from app.services import mail_sync
+from app.services import mail_sync, welcome_email
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +121,14 @@ def _record_claim(user_id: str, address: str) -> None:
         logger.error("Could not record claimed address for %s: %s", user_id, e)
 
 
+def _is_first_claim(user_id: str) -> bool:
+    """Only the first mailbox is welcomed. Unknown counts as not first."""
+    try:
+        return not _read_claims(user_id)
+    except Exception:
+        return False
+
+
 @router.get("/status")
 def mail_status(payload: dict = Depends(current_payload)):
     """Plan, quota and the addresses claimed through the dashboard."""
@@ -187,7 +195,11 @@ def _password_problem(password: Any, local_part: str) -> Optional[str]:
 
 
 @router.post("/claim")
-def claim_address(body: ClaimRequest, payload: dict = Depends(current_payload)):
+def claim_address(
+    body: ClaimRequest,
+    payload: dict = Depends(current_payload),
+    background: BackgroundTasks = None,
+):
     """
     Claim `local_part@aivorymail.com` with the customer's own password.
     Needs a live Mail plan. The password is passed to Mail and nowhere else:
@@ -220,7 +232,12 @@ def claim_address(body: ClaimRequest, payload: dict = Depends(current_payload)):
 
     address = result.get("address") if isinstance(result, dict) else None
     if address:
+        first = _is_first_claim(user_id)
         _record_claim(user_id, address)
+        if first and background is not None and payload.get("email"):
+            background.add_task(
+                welcome_email.send_mailbox_welcome, payload["email"], address, state["plan_expires_at"]
+            )
     # Mail creates an IMAP app password for a password-backed mailbox and shows
     # it once; it is relayed and never logged or stored here.
     return {

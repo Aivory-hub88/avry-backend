@@ -9,7 +9,7 @@ attacker a way to tell which addresses exist.
 """
 
 import logging
-from typing import Optional
+from typing import Dict, Optional
 
 from app.config import settings
 
@@ -32,6 +32,8 @@ async def send_email(
     html: str,
     text: str,
     from_address: Optional[str] = None,
+    reply_to: Optional[str] = None,
+    inline: Optional[Dict[str, bytes]] = None,
 ) -> bool:
     """
     Send one email. Returns False (never raises) if it could not be delivered.
@@ -52,6 +54,11 @@ async def send_email(
         message["Subject"] = subject
         message.set_content(text)
         message.add_alternative(html, subtype="html")
+        if reply_to:
+            message["Reply-To"] = reply_to
+        # PNGs the HTML refers to as cid:<name>, so no mail client has to fetch them.
+        for name, data in (inline or {}).items():
+            message.get_payload()[1].add_related(data, "image", "png", cid=f"<{name}>")
 
         # 587 is STARTTLS, 465 is implicit TLS. Getting this backwards hangs
         # the connection until the timeout rather than failing cleanly.
