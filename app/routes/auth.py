@@ -3,7 +3,7 @@ Authentication API endpoints.
 """
 
 import logging
-from fastapi import APIRouter, HTTPException, Header, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Header, Depends, Request
 from typing import Optional
 
 from app.models.user import (
@@ -11,7 +11,7 @@ from app.models.user import (
     TokenPair, TokenRefreshRequest, AuthResponse
 )
 from app.services.auth_service import AuthService, PaymentRequiredError
-from app.services import turnstile
+from app.services import turnstile, welcome_email
 from app.database.db_service import DatabaseService
 from app.utils.cache import cache_user, get_cached_user
 
@@ -51,6 +51,7 @@ async def register(
     user_data: UserCreate,
     request: Request,
     x_internal_token: Optional[str] = Header(None),
+    background: BackgroundTasks = None,
 ):
     """
     Register new user account.
@@ -102,6 +103,11 @@ async def register(
                 logger.warning(f"[!] Failed to publish user.created event: {e}")
         
         logger.info(f"User registered successfully: {result.user.user_id}")
+        # Someone signing up inside the Mail checkout is welcomed once, when
+        # their mailbox is created.
+        from_mail_checkout = (request.headers.get("origin") or "").startswith("https://mail.aivory.")
+        if background is not None and not from_mail_checkout:
+            background.add_task(welcome_email.send_account_welcome, result.user.email)
         return result
         
     except ValueError as e:
