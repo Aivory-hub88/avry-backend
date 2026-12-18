@@ -44,12 +44,13 @@ class _Cursor:
         elif sql.startswith("SELECT email FROM identity.users"):
             self._next = ("owner@example.com",)
         elif "RETURNING extra_mailboxes" in sql:
-            self._next = self.state
+            self._next = self.state if len(self.state) == 4 else (*self.state, 0)
         elif sql.startswith("SELECT address FROM billing.mail_claims"):
             self.rows = self.claims
             self._next = None
         elif sql.startswith("SELECT extra_mailboxes"):
-            self._next = self.state if self.state != (0, None, None) else None
+            s3 = self.state[:3]
+            self._next = s3 if s3 != (0, None, None) else None
         else:
             self._next = None
 
@@ -108,7 +109,7 @@ class MailGrant(unittest.TestCase):
     def test_annual_grants_15_mailboxes_for_365_days_and_syncs_mail(self):  # noqa
         out, conn, req = _grant("mail_annual")
         sql, params = [c for c in conn.cur.calls if "billing.mail_entitlements" in c[0]][0]
-        self.assertEqual(params[1:], (365, 365))
+        self.assertEqual(params[1:], (0, 365, 0, 0, 365))
         self.assertTrue(conn.committed)
         (method, url), kw = req.call_args
         self.assertEqual((method, url), ("PUT", "https://mail.test/v1/internal/accounts/u1"))
@@ -116,9 +117,18 @@ class MailGrant(unittest.TestCase):
         self.assertEqual(
             kw["json"],
             {"owner_email": "owner@example.com", "max_mailboxes": 15,
+             "max_storage_bytes": 15 * 2 * (1024 ** 3),
              "status": "active", "expires_at": PLAN.isoformat()},
         )
         self.assertEqual(out["detail"]["max_mailboxes"], 15)
+
+    def test_annual_5_and_10_plans_set_tier_seats(self):
+        for product, delta, seats in (("mail_annual_5", -10, 5), ("mail_annual_10", -5, 10)):
+            out, conn, req = _grant(product, conn=_Conn(state=(delta, PLAN, None)))
+            sql, params = [c for c in conn.cur.calls if "billing.mail_entitlements" in c[0]][0]
+            self.assertEqual(params[1:], (delta, 365, delta, delta, 365))
+            self.assertEqual(req.call_args.kwargs["json"]["max_mailboxes"], seats)
+            self.assertEqual(out["detail"]["max_mailboxes"], seats)
 
     def test_extras_add_to_quota(self):
         for product, n in (("mail_extra_1", 1), ("mail_extra_5", 5), ("mail_extra_10", 10)):
@@ -209,8 +219,31 @@ class MailGrant(unittest.TestCase):
     def test_ids_match_payments_catalogue(self):
         self.assertEqual(
             ent.MAIL_PRODUCTS,
-            {"mail_annual", "mail_extra_1", "mail_extra_5", "mail_extra_10", "mail_assistant"},
+            {
+                "mail_annual_5",
+                "mail_annual_10",
+                "mail_annual",
+                "mail_extra_1",
+                "mail_extra_5",
+                "mail_extra_10",
+                "mail_storage_50",
+                "mail_assistant",
+            },
         )
+
+    def test_storage_50_adds_50_gib_and_syncs_mail(self):
+        out, conn, req = _grant("mail_storage_50", conn=_Conn(state=(0, PLAN, None, 50)))
+        sql, params = [c for c in conn.cur.calls if "billing.mail_entitlements" in c[0]][0]
+        self.assertEqual(params[1:], (50, 50))
+        self.assertEqual(req.call_args.kwargs["json"]["max_storage_bytes"], (15 * 2 + 50) * (1024 ** 3))
+        self.assertEqual(out["detail"]["extra_storage_gb"], 50)
+        self.assertTrue(out["detail"]["mail_synced"])
+
+    def test_storage_without_plan_is_recorded_but_not_sent(self):
+        out, conn, req = _grant("mail_storage_50", conn=_Conn(state=(0, None, None, 50)))
+        req.assert_not_called()
+        self.assertTrue(conn.committed)
+        self.assertFalse(out["detail"]["mail_synced"])
 
 
 class MailEndpoints(unittest.TestCase):

@@ -110,7 +110,7 @@ def _request(
     raise MailUnavailable(f"mail answered {response.status_code}")
 
 
-def put_account(user_id: str, owner_email: str, max_mailboxes: int, expires_at) -> Any:
+def put_account(user_id: str, owner_email: str, max_mailboxes: int, expires_at, max_storage_bytes: Optional[int] = None) -> Any:
     """Set the account's full quota state in Mail. Raises MailUnavailable/MailRejected."""
     return _request(
         "PUT",
@@ -121,6 +121,7 @@ def put_account(user_id: str, owner_email: str, max_mailboxes: int, expires_at) 
             "max_mailboxes": max_mailboxes,
             "status": "active",
             "expires_at": expires_at.isoformat() if expires_at is not None else None,
+            **({"max_storage_bytes": max_storage_bytes} if max_storage_bytes is not None else {}),
         },
     )
 

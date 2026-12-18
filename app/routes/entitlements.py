@@ -98,10 +98,17 @@ BUNDLE_BONUS_TIER = {
 MAIL_BASE_MAILBOXES = 15
 MAIL_PLAN_DAYS = 365
 MAIL_ASSISTANT_DAYS = 30
+MAIL_PLAN_DELTA = {
+    "mail_annual_5": -10,   # 5 base seats (15 - 10)
+    "mail_annual_10": -5,   # 10 base seats (15 - 5)
+    "mail_annual": 0,       # 15 base seats
+}
 MAIL_PRODUCTS = frozenset(
-    {"mail_annual", "mail_extra_1", "mail_extra_5", "mail_extra_10", "mail_assistant"}
+    {"mail_annual_5", "mail_annual_10", "mail_annual", "mail_extra_1", "mail_extra_5", "mail_extra_10", "mail_storage_50", "mail_assistant"}
 )
 MAIL_EXTRA_MAILBOXES = {"mail_extra_1": 1, "mail_extra_5": 5, "mail_extra_10": 10}
+MAIL_STORAGE_PACKS = {"mail_storage_50": 50}
+GIB = 1024 ** 3
 
 SUBSCRIPTION_DAYS = 31
 ANNUAL_SUBSCRIPTION_DAYS = 365
@@ -133,24 +140,31 @@ CREATE INDEX IF NOT EXISTS mail_claims_user_idx ON billing.mail_claims (user_id)
 CREATE TABLE IF NOT EXISTS billing.mail_entitlements (
     user_id               TEXT PRIMARY KEY,
     extra_mailboxes       INTEGER NOT NULL DEFAULT 0,
+    extra_storage_gb      INTEGER NOT NULL DEFAULT 0,
     plan_expires_at       TIMESTAMPTZ,
     assistant_expires_at  TIMESTAMPTZ,
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE billing.mail_entitlements ADD COLUMN IF NOT EXISTS extra_storage_gb INTEGER NOT NULL DEFAULT 0;
 """
 
 # One statement per Mail product. Each returns the user's resulting state so the
 # value synced to Mail is exactly what was stored. The upsert row-locks the
 # user's entitlement until commit, so two concurrent grants for one user queue.
 _MAIL_UPSERT_PLAN = """
-    INSERT INTO billing.mail_entitlements (user_id, plan_expires_at, updated_at)
-    VALUES (%s, now() + make_interval(days => %s), now())
+    INSERT INTO billing.mail_entitlements (user_id, extra_mailboxes, plan_expires_at, updated_at)
+    VALUES (%s, %s, now() + make_interval(days => %s), now())
     ON CONFLICT (user_id) DO UPDATE
-       SET plan_expires_at = GREATEST(
+       SET extra_mailboxes = CASE
+               WHEN billing.mail_entitlements.plan_expires_at IS NULL
+                   THEN billing.mail_entitlements.extra_mailboxes + %s
+               ELSE GREATEST(billing.mail_entitlements.extra_mailboxes, %s)
+           END,
+           plan_expires_at = GREATEST(
                COALESCE(billing.mail_entitlements.plan_expires_at, now()), now()
            ) + make_interval(days => %s),
            updated_at = now()
-    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at
+    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at, extra_storage_gb
 """
 _MAIL_UPSERT_EXTRA = """
     INSERT INTO billing.mail_entitlements (user_id, extra_mailboxes, updated_at)
@@ -158,7 +172,15 @@ _MAIL_UPSERT_EXTRA = """
     ON CONFLICT (user_id) DO UPDATE
        SET extra_mailboxes = billing.mail_entitlements.extra_mailboxes + %s,
            updated_at = now()
-    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at
+    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at, extra_storage_gb
+"""
+_MAIL_UPSERT_STORAGE = """
+    INSERT INTO billing.mail_entitlements (user_id, extra_storage_gb, updated_at)
+    VALUES (%s, %s, now())
+    ON CONFLICT (user_id) DO UPDATE
+       SET extra_storage_gb = billing.mail_entitlements.extra_storage_gb + %s,
+           updated_at = now()
+    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at, extra_storage_gb
 """
 _MAIL_UPSERT_ASSISTANT = """
     INSERT INTO billing.mail_entitlements (user_id, assistant_expires_at, updated_at)
@@ -168,7 +190,7 @@ _MAIL_UPSERT_ASSISTANT = """
                COALESCE(billing.mail_entitlements.assistant_expires_at, now()), now()
            ) + make_interval(days => %s),
            updated_at = now()
-    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at
+    RETURNING extra_mailboxes, plan_expires_at, assistant_expires_at, extra_storage_gb
 """
 
 
@@ -233,15 +255,20 @@ def _grant_mail(cur, user_id: str, product: str) -> dict:
       * `mail_assistant` has no field in Mail (it is an assistant-service
         entitlement), so it is recorded here only and makes no Mail call.
     """
-    if product == "mail_annual":
-        cur.execute(_MAIL_UPSERT_PLAN, (user_id, MAIL_PLAN_DAYS, MAIL_PLAN_DAYS))
+    if product in MAIL_PLAN_DELTA:
+        delta = MAIL_PLAN_DELTA[product]
+        cur.execute(_MAIL_UPSERT_PLAN, (user_id, delta, MAIL_PLAN_DAYS, delta, delta, MAIL_PLAN_DAYS))
     elif product in MAIL_EXTRA_MAILBOXES:
         n = MAIL_EXTRA_MAILBOXES[product]
         cur.execute(_MAIL_UPSERT_EXTRA, (user_id, n, n))
+    elif product in MAIL_STORAGE_PACKS:
+        gb = MAIL_STORAGE_PACKS[product]
+        cur.execute(_MAIL_UPSERT_STORAGE, (user_id, gb, gb))
     else:  # mail_assistant
         cur.execute(_MAIL_UPSERT_ASSISTANT, (user_id, MAIL_ASSISTANT_DAYS, MAIL_ASSISTANT_DAYS))
-    extra, plan_expires_at, assistant_expires_at = cur.fetchone()
+    extra, plan_expires_at, assistant_expires_at, extra_storage_gb = cur.fetchone()
     max_mailboxes = MAIL_BASE_MAILBOXES + int(extra)
+    max_storage_bytes = (max_mailboxes * 2 + int(extra_storage_gb or 0)) * GIB
 
     synced = False
     if product != "mail_assistant" and plan_expires_at is not None:
@@ -251,10 +278,12 @@ def _grant_mail(cur, user_id: str, product: str) -> dict:
         if not owner_email:
             # Mail requires owner_email and retrying cannot invent one.
             raise mail_sync.MailRejected(400, "user has no email address")
-        mail_sync.put_account(user_id, owner_email, max_mailboxes, plan_expires_at)
+        mail_sync.put_account(user_id, owner_email, max_mailboxes, plan_expires_at, max_storage_bytes=max_storage_bytes)
         synced = True
     return {
         "max_mailboxes": max_mailboxes,
+        "extra_storage_gb": int(extra_storage_gb or 0),
+        "max_storage_bytes": max_storage_bytes,
         "plan_expires_at": plan_expires_at.isoformat() if plan_expires_at else None,
         "assistant_expires_at": assistant_expires_at.isoformat() if assistant_expires_at else None,
         "mail_synced": synced,
