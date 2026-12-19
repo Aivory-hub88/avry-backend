@@ -4,6 +4,7 @@ Authentication, Authorization, and Tier Management
 Port: 8081
 """
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -219,9 +220,21 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[!] Warning: Could not start event consumer: {e}")
 
+    # Push when an agent is waiting for an approval (off unless PUSH_APPROVAL_SWEEPER_ENABLED=true
+    # and APNs is configured; see app/services/push_approvals.py).
+    push_sweeper = None
+    try:
+        from app.services.push_approvals import run_poller as _push_approvals_poller
+        push_sweeper = asyncio.create_task(_push_approvals_poller())
+    except Exception as e:
+        print(f"[!] Warning: Could not start push approval sweeper: {e}")
+
     yield
 
     print(f"[{datetime.now().isoformat()}] [SHUTDOWN] AVRY-Backend service shutting down...")
+
+    if push_sweeper:
+        push_sweeper.cancel()
 
     # Close PostgreSQL pool
     if _PG_MODULE:

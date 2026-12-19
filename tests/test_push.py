@@ -1,4 +1,5 @@
 """Push: provider token, payload, per-device sends, dead-token handling, device routes."""
+import asyncio
 import json
 import os
 from unittest.mock import MagicMock, patch
@@ -167,3 +168,145 @@ def test_notify_user_revokes_dead_tokens(key):
 def test_notify_user_rejects_unknown_kind():
     with pytest.raises(ValueError):
         routes.notify_user("u1", "spam", "t", "b")
+
+
+# ---- approval sweeper ---------------------------------------------------
+
+from app.services import push_approvals as sweeper  # noqa: E402
+
+
+class _Cur:
+    def __init__(self, db):
+        self.db, self.rows = db, []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=()):
+        db = self.db
+        if "pg_try_advisory_lock" in sql:
+            self.rows = [(db.lock_free,)]
+        elif "SELECT DISTINCT user_id" in sql:
+            self.rows = [(u,) for u in db.users]
+        elif "SELECT 1 FROM product.push_notified" in sql:
+            self.rows = [(1,)] if any(k[0] == params[0] for k in db.notified) else []
+        elif "INSERT INTO product.push_notified" in sql:
+            key = (params[0], params[1], params[2])
+            if key in db.notified:
+                self.rows = []
+            else:
+                db.notified.add(key)
+                self.rows = [(params[2],)]
+        else:
+            self.rows = []
+        db.statements.append(sql)
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+
+class _Db:
+    def __init__(self, users=("u1",), lock_free=True):
+        self.users, self.lock_free = list(users), lock_free
+        self.notified, self.statements = set(), []
+
+    def cursor(self):
+        return _Cur(self)
+
+    def commit(self):
+        pass
+
+
+def _row(i, tool="tenant_composio-gmail__GMAIL_SEND_EMAIL"):
+    return {"id": i, "tool_name": tool, "arguments": {"body": "secret contents"}}
+
+
+def test_describe_tool_matches_the_dashboard():
+    assert sweeper.describe_tool("tenant_composio-gmail__GMAIL_SEND_EMAIL") == "Gmail — Send email"
+    assert sweeper.describe_tool("tenant_aivory-mail__send") == "Mail — Send"
+    assert sweeper.describe_tool("web_search") == "Web search"
+
+
+def test_message_for_one_and_many_never_includes_arguments():
+    t, b = sweeper.message_for([_row("a")])
+    assert t == "Approval needed" and b == "Gmail — Send email" and "secret" not in b
+    t, b = sweeper.message_for([_row("a"), _row("b"), _row("c")])
+    assert t == "3 approvals waiting" and b == "Gmail — Send email and 2 more"
+
+
+def test_first_sight_is_a_baseline_and_sends_nothing():
+    asyncio.run(_first_sight_is_a_baseline_and_sends_nothing())
+
+
+async def _first_sight_is_a_baseline_and_sends_nothing():
+    db, calls = _Db(), []
+
+    async def pending(uid):
+        return [_row("a"), _row("b")]
+
+    out = await sweeper.sweep_once(db, pending, lambda *a, **k: calls.append(a) or {})
+    assert out == {"users": 1, "pushed": 0} and calls == []
+    assert {k[2] for k in db.notified} == {"a", "b"}
+
+
+def test_only_approvals_not_seen_before_are_pushed_once():
+    asyncio.run(_only_approvals_not_seen_before_are_pushed_once())
+
+
+async def _only_approvals_not_seen_before_are_pushed_once():
+    db, calls = _Db(), []
+    state = {"rows": [_row("a")]}
+
+    async def pending(uid):
+        return state["rows"]
+
+    notify = lambda *a, **k: calls.append((a, k)) or {}  # noqa: E731
+    await sweeper.sweep_once(db, pending, notify)  # baseline
+    state["rows"] = [_row("a"), _row("b")]
+    out = await sweeper.sweep_once(db, pending, notify)
+    assert out["pushed"] == 1
+    (args, kw), = calls
+    assert args[:3] == ("u1", "approvals", "Approval needed") and kw == {"url": "/inbox"}
+    await sweeper.sweep_once(db, pending, notify)  # nothing new now
+    assert len(calls) == 1
+
+
+def test_one_users_gateway_failure_does_not_stop_the_others():
+    asyncio.run(_one_users_gateway_failure_does_not_stop_the_others())
+
+
+async def _one_users_gateway_failure_does_not_stop_the_others():
+    db, calls = _Db(users=("bad", "good")), []
+    seen = {}
+
+    async def pending(uid):
+        if uid == "bad":
+            raise RuntimeError("gateway down")
+        return [_row("x")]
+
+    await sweeper.sweep_once(db, pending, lambda *a, **k: calls.append(a) or {})
+    assert any(k[0] == "good" for k in db.notified) and not any(k[0] == "bad" for k in db.notified)
+
+
+def test_another_worker_holding_the_lock_means_no_sweep():
+    asyncio.run(_another_worker_holding_the_lock_means_no_sweep())
+
+
+async def _another_worker_holding_the_lock_means_no_sweep():
+    db = _Db(lock_free=False)
+
+    async def pending(uid):
+        raise AssertionError("must not be called")
+
+    assert await sweeper.sweep_once(db, pending, lambda *a, **k: {}) == {"users": 0, "pushed": 0}
+
+
+def test_sweeper_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("PUSH_APPROVAL_SWEEPER_ENABLED", raising=False)
+    assert sweeper.enabled() is False
