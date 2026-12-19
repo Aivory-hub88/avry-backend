@@ -63,8 +63,21 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[!] Room reminder sweeper failed to start: {e}")
 
+    # Push when an agent is waiting for an approval (app/services/push_approvals.py). Idle unless
+    # PUSH_APPROVAL_SWEEPER_ENABLED=true and the APNs key is configured.
+    push_task = None
+    if _PG:
+        try:
+            from app.services import push_approvals
+            push_task = asyncio.create_task(push_approvals.run_poller())
+            print("[OK] Push approval sweeper started")
+        except Exception as e:
+            print(f"[!] Push approval sweeper failed to start: {e}")
+
     yield
     print("[SHUTDOWN] avry-backend stopping...")
+    if push_task:
+        push_task.cancel()
     if reminder_task:
         reminder_task.cancel()
     if cleanup_task:
@@ -198,6 +211,13 @@ try:
     print("[OK] n8n MCP connection routes registered")
 except Exception as e:
     print(f"[!] n8n MCP connection routes failed: {e}")
+
+try:
+    from app.routes.push_devices import router as push_devices_router
+    app.include_router(push_devices_router)
+    print("[OK] Push device routes registered")
+except Exception as e:
+    print(f"[!] Push device routes failed: {e}")
 
 try:
     from app.routes.tenant_scheduled_runs import router as tenant_scheduled_runs_router
