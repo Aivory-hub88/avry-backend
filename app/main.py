@@ -4,6 +4,7 @@ Authentication, Authorization, and Tier Management
 Port: 8081
 """
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -163,6 +164,13 @@ except Exception as e:
     mcp_image_downloads_router = None
 
 try:
+    from app.routes.push_devices import router as push_devices_router
+    print("[✓] Push device routes registered")
+except Exception as e:
+    print(f"[!] Warning: Could not import push device routes: {e}")
+    push_devices_router = None
+
+try:
     from app.routes.byok_keys import router as byok_keys_router
     print("[✓] BYOK key routes registered")
 except Exception as e:
@@ -212,9 +220,21 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[!] Warning: Could not start event consumer: {e}")
 
+    # Push when an agent is waiting for an approval (off unless PUSH_APPROVAL_SWEEPER_ENABLED=true
+    # and APNs is configured; see app/services/push_approvals.py).
+    push_sweeper = None
+    try:
+        from app.services.push_approvals import run_poller as _push_approvals_poller
+        push_sweeper = asyncio.create_task(_push_approvals_poller())
+    except Exception as e:
+        print(f"[!] Warning: Could not start push approval sweeper: {e}")
+
     yield
 
     print(f"[{datetime.now().isoformat()}] [SHUTDOWN] AVRY-Backend service shutting down...")
+
+    if push_sweeper:
+        push_sweeper.cancel()
 
     # Close PostgreSQL pool
     if _PG_MODULE:
@@ -309,6 +329,8 @@ if mcp_image_downloads_router:
     app.include_router(mcp_image_downloads_router)
 if byok_keys_router:
     app.include_router(byok_keys_router)
+if push_devices_router:
+    app.include_router(push_devices_router)
 if transcribe_router:
     app.include_router(transcribe_router)
 

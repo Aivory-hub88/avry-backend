@@ -19,6 +19,7 @@ webauthn>=2.5.3,<3
 # API & HTTP
 requests==2.31.0
 httpx==0.27.0
+h2>=4.1,<5  # APNs only speaks HTTP/2 (httpx http2=True)
 python-multipart==0.0.6
 
 # Attachment extraction (chat agents reading documents)
