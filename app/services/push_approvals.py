@@ -122,6 +122,9 @@ async def sweep_once(
     """One pass. Returns {'users': n, 'pushed': n}. Holds the advisory lock for the pass."""
     stats = {"users": 0, "pushed": 0}
     _ensure_schema(conn)
+    # product.push_devices is created lazily by the first registration; the sweeper must not
+    # fail (and poison the transaction) while it does not exist yet.
+    push_devices._ensure_schema(conn)
     with conn.cursor() as cur:
         cur.execute("SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,))
         if not cur.fetchone()[0]:
