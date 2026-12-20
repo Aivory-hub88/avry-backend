@@ -166,7 +166,7 @@ def list_devices(user: dict = Depends(get_current_user_payload)):
     }
 
 
-def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[str] = None) -> dict:
+def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[str] = None, data: Optional[dict] = None, category: Optional[str] = None, thread_id: Optional[str] = None) -> dict:
     """Push to every active device of `user_id` that has `kind` switched on. Never raises:
     a failed push must not break the action that caused it."""
     if kind not in KINDS:
@@ -187,7 +187,8 @@ def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[st
                 (user_id, kind),
             )
             devices = [{"token": t, "environment": e} for t, e in cur.fetchall()]
-        payload = push_service.build_payload(title, body, {"url": url} if url else None, thread_id=kind)
+        extra = {**({"url": url} if url else {}), **(data or {})}
+        payload = push_service.build_payload(title, body, extra or None, thread_id=thread_id or kind, category=category)
         result = push_service.send_to_devices(devices, payload)
         if result["dead_tokens"]:
             with conn.cursor() as cur:
@@ -203,3 +204,28 @@ def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[st
         return {"sent": 0, "failed": 0, "dead_tokens": [], "skipped": "error"}
     finally:
         conn.close()
+
+
+
+class DecideApproval(BaseModel):
+    decision: str  # "approve" | "deny"
+    token: str
+
+
+@router.post("/approvals/{approval_id}/decide")
+async def decide_approval(approval_id: str, body: DecideApproval):
+    """Approve / deny from a notification's buttons. No login: the signed token in the push is the
+    credential (see app/services/push_actions.py); the gateway's own ownership check still applies."""
+    from app.routes import agent_approvals
+    from app.services import push_actions
+
+    if body.decision not in ("approve", "deny"):
+        raise HTTPException(status_code=400, detail='decision must be "approve" or "deny"')
+    claims = push_actions.verify_token(body.token, approval_id)
+    if claims is None:
+        raise HTTPException(status_code=403, detail="This notification can no longer decide that approval.")
+    return await agent_approvals.resolve_approval(
+        approval_id,
+        agent_approvals.ApprovalDecision(decision=body.decision, agent_type=claims["t"]),
+        {"user_id": claims["u"]},
+    )
