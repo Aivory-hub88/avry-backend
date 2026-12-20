@@ -10,6 +10,14 @@ Dashboard-facing (JWT auth):
 Dashboard server-to-server (X-Agent-Turn-Token, same secret as /telegram/internal/agent-turn):
     POST   /api/v1/whatsapp/inbound            -> a Kapso message forwarded by the dashboard webhook
     PUT    /api/v1/whatsapp/internal/addon     -> switch the WhatsApp add-on on/off for a tenant
+    POST   /api/v1/whatsapp/internal/outbound  -> send an approved message to one of the tenant's contacts
+    PUT    /api/v1/whatsapp/internal/outbound/pause -> pause/resume outbound for every tenant (kill switch)
+
+Dashboard-facing, contacts an agent may message (JWT auth; see docs/whatsapp-outbound-contacts-design.md):
+    GET    /api/v1/whatsapp/contacts           -> the tenant's contacts (numbers masked)
+    POST   /api/v1/whatsapp/contacts           -> add a contact; the owner confirms the person agreed
+    DELETE /api/v1/whatsapp/contacts/{id}      -> remove a contact
+    PUT    /api/v1/whatsapp/outbound/agents/{agent_type} -> switch an agent's outbound sending on/off (off by default)
 """
 
 import logging
@@ -24,6 +32,7 @@ from app.routes.telegram import (
     require_agent_turn_token,
     _require_paid_agents,
 )
+from app.services.whatsapp_outbound import WhatsAppOutbound
 from app.services.whatsapp_service import AddonRequired, WhatsAppService, normalize_wa_id
 
 logger = logging.getLogger(__name__)
@@ -31,6 +40,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/whatsapp", tags=["whatsapp"])
 
 whatsapp_service = WhatsAppService(db_service)
+outbound = WhatsAppOutbound(whatsapp_service)
 
 ADDON_REQUIRED_CODE = "whatsapp_addon_required"
 
@@ -116,6 +126,12 @@ def inbound(body: InboundMessage, background: BackgroundTasks):
     decision = whatsapp_service.classify_inbound(msg)
     if decision["reply"]:
         whatsapp_service.send_text(normalize_wa_id(msg["from"]), decision["reply"])
+    if decision["status"] == "not_handled" and not decision["binding"]:
+        # Not an agent chat: if the sender is someone an owner added as a contact, keep their 24h window
+        # open and honor STOP. The message still goes on to the CRM (status stays not_handled).
+        stop_reply = outbound.on_inbound(msg["from"], msg.get("text") or "")
+        if stop_reply:
+            whatsapp_service.send_text(normalize_wa_id(msg["from"]), stop_reply)
     if decision["binding"]:
         background.add_task(whatsapp_service.run_turn, decision["binding"], msg)
     return {"status": decision["status"]}
@@ -131,3 +147,110 @@ class AddonRequest(BaseModel):
 def set_addon(body: AddonRequest):
     """Called by the dashboard's billing flow when the add-on is bought, renewed or lapses."""
     return whatsapp_service.set_addon(body.tenant_user_id, body.active, body.expires_at)
+
+
+# ---- contacts an agent may message --------------------------------------------------------------------
+
+
+def _mask(wa: str) -> str:
+    return f"+{wa[:2]}{'•' * max(len(wa) - 6, 0)}{wa[-4:]}" if len(wa) >= 7 else "•••"
+
+
+def _public_contact(c: dict) -> dict:
+    return {
+        "contact_id": c["contact_id"],
+        "name": c.get("name"),
+        "masked_number": _mask(c.get("wa_id") or ""),
+        "opted_out": bool(c.get("opted_out")),
+        "window_open_until": c.get("last_inbound_at"),
+        "created_at": c.get("created_at"),
+    }
+
+
+class ContactRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    number: str = Field(min_length=7, max_length=32)
+    # The owner's statement that this person agreed to receive messages from their agent.
+    opt_in_attested: bool
+
+
+@router.get("/contacts")
+def list_contacts(user: dict = Depends(get_current_user_payload)):
+    return {"contacts": [_public_contact(c) for c in outbound.list_contacts(user["user_id"])]}
+
+
+@router.post("/contacts")
+def add_contact(body: ContactRequest, user: dict = Depends(get_current_user_payload)):
+    _require_paid_agents(user["user_id"])
+    try:
+        return _public_contact(outbound.add_contact(user["user_id"], body.name, body.number, body.opt_in_attested))
+    except FileExistsError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except OverflowError as e:
+        raise HTTPException(status_code=429, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/contacts/{contact_id}")
+def delete_contact(contact_id: str, user: dict = Depends(get_current_user_payload)):
+    if not outbound.delete_contact(user["user_id"], contact_id):
+        raise HTTPException(status_code=404, detail="Contact not found")
+    return {"success": True}
+
+
+class OutboundAgentRequest(BaseModel):
+    enabled: bool
+
+
+@router.put("/outbound/agents/{agent_type}")
+def set_outbound_agent(agent_type: str, body: OutboundAgentRequest, user: dict = Depends(get_current_user_payload)):
+    _require_paid_agents(user["user_id"])
+    try:
+        rec = outbound.set_agent_enabled(user["user_id"], agent_type, body.enabled)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"agent_type": agent_type, "enabled": rec["agents"][agent_type]}
+
+
+class TemplateSend(BaseModel):
+    name: str = Field(min_length=1, max_length=512)
+    language: str = Field(min_length=2, max_length=10)
+    params: list[str] = Field(default_factory=list, max_length=10)
+
+
+class OutboundRequest(BaseModel):
+    tenant_user_id: str = Field(min_length=1, max_length=128)
+    agent_type: str = Field(min_length=1, max_length=64)
+    contact_id: str = Field(min_length=1, max_length=64)
+    text: Optional[str] = Field(default=None, max_length=12000)
+    template: Optional[TemplateSend] = None
+    # Who approved this exact send and the pending-approval row it came from.
+    approved_by: Optional[str] = Field(default=None, max_length=128)
+    approval_id: Optional[str] = Field(default=None, max_length=128)
+
+
+@router.post("/internal/outbound", dependencies=[Depends(require_agent_turn_token)])
+def send_outbound(body: OutboundRequest):
+    """One approved message to one of the tenant's contacts. 200 with `status` sent | rejected | failed and a
+    stable `code`; the caller reports the truth to the owner. Never sends without an approval."""
+    return outbound.send(
+        tenant_user_id=body.tenant_user_id,
+        agent_type=body.agent_type,
+        contact_id=body.contact_id,
+        text=body.text,
+        template=body.template.model_dump() if body.template else None,
+        approved_by=body.approved_by,
+        approval_id=body.approval_id,
+    )
+
+
+class PauseRequest(BaseModel):
+    paused: bool
+    reason: Optional[str] = Field(default=None, max_length=200)
+
+
+@router.put("/internal/outbound/pause", dependencies=[Depends(require_agent_turn_token)])
+def pause_outbound(body: PauseRequest):
+    """Kill switch for every tenant. Phase 6 flips it from the number-quality webhook; an operator can too."""
+    return outbound.set_paused(body.paused, body.reason)

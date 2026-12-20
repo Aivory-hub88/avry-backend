@@ -313,6 +313,34 @@ class WhatsAppService:
                 ok = False
         return ok
 
+    def send_template(self, wa_id: str, name: str, language: str, params: list) -> bool:
+        """Send an approved template (the only business-initiated message allowed outside the 24h window).
+
+        `params` fill the body variables {{1}}, {{2}}... in order. Meta decides whether the template is
+        approved; a refusal comes back as a failed send."""
+        try:
+            headers = self._kapso_headers()
+            url = f"{KAPSO_META}/{self._phone_number_id()}/messages"
+        except RuntimeError as e:
+            logger.error("WhatsApp send not configured: %s", e)
+            return False
+        template = {"name": name, "language": {"code": language}}
+        if params:
+            template["components"] = [{"type": "body", "parameters": [{"type": "text", "text": str(p)} for p in params]}]
+        try:
+            r = requests.post(
+                url,
+                headers=headers,
+                json={"messaging_product": "whatsapp", "to": wa_id, "type": "template", "template": template},
+                timeout=15,
+            )
+            if not r.ok:
+                logger.error("Kapso template send failed %s: %s", r.status_code, r.text[:200])
+            return r.ok
+        except requests.RequestException as e:
+            logger.error("Kapso template send error: %s", e)
+            return False
+
     def send_to_binding(self, binding: dict, text: str) -> bool:
         """Proactive send (reminders, scheduled runs): only inside the 24h window.
 
