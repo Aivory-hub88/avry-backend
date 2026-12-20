@@ -33,6 +33,9 @@ HOSTS = {
     "sandbox": "https://api.sandbox.push.apple.com",
 }
 DEFAULT_TOPIC = "uk.aivory.app"
+LIVE_ACTIVITY_TOPIC_SUFFIX = ".push-type.liveactivity"
+# Must match ApprovalAttributes in the iOS app (ios-extension/LiveActivity/ApprovalAttributes.swift).
+LIVE_ACTIVITY_ATTRIBUTES_TYPE = "ApprovalAttributes"
 
 # Apple wants a fresh provider token between every 20 and 60 minutes.
 _TOKEN_TTL_SECONDS = 50 * 60
@@ -84,6 +87,44 @@ def build_payload(title: str, body: str, data: Optional[dict] = None, thread_id:
         # Custom keys sit beside "aps"; the app reads `url` to open the right screen.
         payload.update(data)
     return payload
+
+
+def build_live_activity_start(title: str, detail: str, approval_id: str, action_token: str, now: Optional[float] = None) -> dict:
+    """Push-to-start payload for the approval Live Activity (Approve / Deny buttons on the Lock Screen)."""
+    return {
+        "aps": {
+            "timestamp": int(now or time.time()),
+            "event": "start",
+            "content-state": {"title": title, "detail": detail, "status": "pending"},
+            "attributes-type": LIVE_ACTIVITY_ATTRIBUTES_TYPE,
+            "attributes": {"approvalId": approval_id, "token": action_token},
+            # An activity that cannot be shown (user turned Live Activities off) still reaches the user as this alert.
+            "alert": {"title": title, "body": detail},
+        }
+    }
+
+
+def send_live_activity_start(client: httpx.Client, la_token: str, environment: str, payload: dict) -> tuple[bool, Optional[str]]:
+    """Start the activity on one device with its push-to-start token. Returns (accepted_by_apns, reason)."""
+    host = HOSTS.get(environment, HOSTS["production"])
+    topic = os.getenv("APNS_TOPIC", DEFAULT_TOPIC) + LIVE_ACTIVITY_TOPIC_SUFFIX
+    resp = client.post(
+        f"{host}/3/device/{la_token}",
+        content=json.dumps(payload).encode("utf-8"),
+        headers={
+            "authorization": f"bearer {provider_token()}",
+            "apns-topic": topic,
+            "apns-push-type": "liveactivity",
+            "apns-priority": "10",
+        },
+    )
+    if resp.status_code == 200:
+        return True, None
+    try:
+        reason = resp.json().get("reason")
+    except Exception:
+        reason = None
+    return False, reason or f"HTTP {resp.status_code}"
 
 
 def send_to_device(
