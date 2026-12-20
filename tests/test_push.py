@@ -376,3 +376,23 @@ def test_internal_whatsapp_push_rejects_oversized_text(internal_client):
         headers={"x-agent-turn-token": "s3cret-token"},
     )
     assert r.status_code == 422
+
+
+def test_empty_first_sweep_does_not_swallow_first_approval():
+    asyncio.run(_empty_first_sweep_does_not_swallow_first_approval())
+
+
+async def _empty_first_sweep_does_not_swallow_first_approval():
+    db, calls = _Db(), []
+    state = {"rows": []}
+
+    async def pending(uid):
+        return state["rows"]
+
+    notify = lambda *a, **k: calls.append((a, k)) or {}  # noqa: E731
+    out0 = await sweeper.sweep_once(db, pending, notify)
+    assert out0 == {"users": 1, "pushed": 0} and calls == []
+    state["rows"] = [_row("first")]
+    out1 = await sweeper.sweep_once(db, pending, notify)
+    assert out1 == {"users": 1, "pushed": 1}
+    assert len(calls) == 1
