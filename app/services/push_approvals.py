@@ -97,6 +97,15 @@ def _record_new(cur, user_id: str, ids: list[str]) -> tuple[list[str], bool]:
     """Remember these approval ids; returns (ids never seen before, whether this user was brand new)."""
     cur.execute("SELECT 1 FROM product.push_notified WHERE user_id = %s AND kind = %s LIMIT 1", (user_id, _KIND))
     first_sight = cur.fetchone() is None
+    if first_sight and not ids:
+        # Mark this user as baselined even when 0 approvals are pending, so the
+        # very first real approval that arrives later is pushed instead of swallowed.
+        cur.execute(
+            "INSERT INTO product.push_notified (user_id, kind, ref_id) VALUES (%s, %s, %s)"
+            " ON CONFLICT DO NOTHING",
+            (user_id, _KIND, "__baseline__"),
+        )
+        return [], True
     fresh: list[str] = []
     for ref in ids:
         cur.execute(
@@ -151,7 +160,7 @@ async def sweep_once(
             stats["pushed"] += 1
         with conn.cursor() as cur:
             cur.execute(
-                "DELETE FROM product.push_notified WHERE kind = %s AND notified_at < now() - make_interval(days => %s)",
+                "DELETE FROM product.push_notified WHERE kind = %s AND ref_id <> '__baseline__' AND notified_at < now() - make_interval(days => %s)",
                 (_KIND, _KEEP_DAYS),
             )
         conn.commit()
