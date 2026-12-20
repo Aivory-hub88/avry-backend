@@ -310,3 +310,23 @@ async def _another_worker_holding_the_lock_means_no_sweep():
 def test_sweeper_is_off_by_default(monkeypatch):
     monkeypatch.delenv("PUSH_APPROVAL_SWEEPER_ENABLED", raising=False)
     assert sweeper.enabled() is False
+
+
+def test_empty_first_sweep_does_not_swallow_first_approval():
+    asyncio.run(_empty_first_sweep_does_not_swallow_first_approval())
+
+
+async def _empty_first_sweep_does_not_swallow_first_approval():
+    db, calls = _Db(), []
+    state = {"rows": []}
+
+    async def pending(uid):
+        return state["rows"]
+
+    notify = lambda *a, **k: calls.append((a, k)) or {}  # noqa: E731
+    out0 = await sweeper.sweep_once(db, pending, notify)
+    assert out0 == {"users": 1, "pushed": 0} and calls == []
+    state["rows"] = [_row("first")]
+    out1 = await sweeper.sweep_once(db, pending, notify)
+    assert out1 == {"users": 1, "pushed": 1}
+    assert len(calls) == 1
