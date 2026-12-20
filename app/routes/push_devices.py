@@ -10,15 +10,19 @@ Dashboard-facing (JWT auth):
     PUT    /api/v1/push/devices          -> register/refresh this device (idempotent)
     POST   /api/v1/push/devices/revoke   -> stop pushing to this device (sign out, toggle off)
     GET    /api/v1/push/devices          -> this account's active devices (token never returned)
+
+Dashboard server-to-server (X-Agent-Turn-Token, the same secret as /telegram/internal/agent-turn):
+    POST   /api/v1/push/internal/whatsapp -> push "new WhatsApp message / reply draft" to a tenant's devices
 """
 
 import logging
 import os
 import re
+import secrets
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, Field, field_validator
 
 from app.routes.agent_actions import get_current_user_payload
 from app.services import push_service
@@ -27,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/push", tags=["push"])
 
-KINDS = ("approvals", "mentions", "runs")
+KINDS = ("approvals", "mentions", "runs", "whatsapp")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS product.push_devices (
@@ -36,7 +40,7 @@ CREATE TABLE IF NOT EXISTS product.push_devices (
     token        TEXT NOT NULL,
     environment  TEXT NOT NULL DEFAULT 'production',
     platform     TEXT NOT NULL DEFAULT 'ios',
-    kinds        TEXT[] NOT NULL DEFAULT ARRAY['approvals','mentions','runs'],
+    kinds        TEXT[] NOT NULL DEFAULT ARRAY['approvals','mentions','runs','whatsapp'],
     status       TEXT NOT NULL DEFAULT 'active',
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -44,6 +48,14 @@ CREATE TABLE IF NOT EXISTS product.push_devices (
     CONSTRAINT push_devices_status_check CHECK (status IN ('active','revoked')),
     CONSTRAINT push_devices_env_check CHECK (environment IN ('sandbox','production'))
 );
+-- Kinds were added after devices registered ("whatsapp" is v2). A device below the current version gets
+-- the new kind once; its owner can switch it off afterwards (registering stamps the current version, so
+-- the backfill never runs again for that row). A device with every kind switched off stays off.
+ALTER TABLE product.push_devices ADD COLUMN IF NOT EXISTS kinds_v INT NOT NULL DEFAULT 1;
+UPDATE product.push_devices
+   SET kinds = kinds || ARRAY['whatsapp'], kinds_v = 2
+ WHERE kinds_v < 2 AND cardinality(kinds) > 0 AND NOT ('whatsapp' = ANY(kinds));
+UPDATE product.push_devices SET kinds_v = 2 WHERE kinds_v < 2;
 CREATE UNIQUE INDEX IF NOT EXISTS push_devices_token_idx ON product.push_devices (token);
 CREATE INDEX IF NOT EXISTS push_devices_user_idx ON product.push_devices (user_id) WHERE status = 'active';
 """
@@ -99,12 +111,13 @@ def register_device(body: RegisterDevice, user: dict = Depends(get_current_user_
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO product.push_devices (user_id, token, environment, kinds)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO product.push_devices (user_id, token, environment, kinds, kinds_v)
+                VALUES (%s, %s, %s, %s, 2)
                 ON CONFLICT (token) DO UPDATE
                    SET user_id = EXCLUDED.user_id,
                        environment = EXCLUDED.environment,
                        kinds = EXCLUDED.kinds,
+                       kinds_v = 2,
                        status = 'active',
                        revoked_at = NULL,
                        last_seen_at = now()
@@ -203,3 +216,45 @@ def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[st
         return {"sent": 0, "failed": 0, "dead_tokens": [], "skipped": "error"}
     finally:
         conn.close()
+
+
+# ---- server-to-server: WhatsApp CRM ------------------------------------------------------------------
+
+
+def require_internal_token(x_agent_turn_token: Optional[str] = Header(None)) -> None:
+    """Same shared secret the dashboard uses for /telegram/internal/agent-turn."""
+    expected = os.getenv("DASHBOARD_AGENT_TURN_TOKEN")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Agent turn token not configured")
+    if not x_agent_turn_token or not secrets.compare_digest(x_agent_turn_token, expected):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+class WhatsAppNotify(BaseModel):
+    user_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=80)
+    # A short line, never the whole message: APNs payloads pass through Apple.
+    body: str = Field(min_length=1, max_length=140)
+    # An in-app path only (no scheme, no host), so a push can never open an outside site.
+    url: Optional[str] = Field(default=None, max_length=300)
+
+    @field_validator("url")
+    @classmethod
+    def _in_app_path(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        if not v.startswith("/") or v.startswith("//") or re.search(r"\s", v):
+            raise ValueError("url must be an in-app path")
+        return v
+
+
+@router.post("/internal/whatsapp", dependencies=[Depends(require_internal_token)])
+def notify_whatsapp(body: WhatsAppNotify):
+    """Push to the tenant's devices that have the `whatsapp` kind on. Counts only: the device tokens
+    stay on the server."""
+    result = notify_user(body.user_id, "whatsapp", body.title, body.body, body.url)
+    return {
+        "sent": result.get("sent", 0),
+        "failed": result.get("failed", 0),
+        "skipped": result.get("skipped"),
+    }

@@ -310,3 +310,69 @@ async def _another_worker_holding_the_lock_means_no_sweep():
 def test_sweeper_is_off_by_default(monkeypatch):
     monkeypatch.delenv("PUSH_APPROVAL_SWEEPER_ENABLED", raising=False)
     assert sweeper.enabled() is False
+
+
+# ---- WhatsApp push (dashboard -> backend) --------------------------------
+
+@pytest.fixture()
+def internal_client(monkeypatch):
+    monkeypatch.setenv("DASHBOARD_AGENT_TURN_TOKEN", "s3cret-token")
+    app = FastAPI()
+    app.include_router(routes.router)
+    return TestClient(app)
+
+
+_NOTE = {"user_id": "u1", "title": "Samuel", "body": "New WhatsApp message", "url": "/crm"}
+
+
+def test_whatsapp_is_a_registrable_kind(client):
+    conn, cur = _fake_conn()
+    with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"):
+        r = client.put("/api/v1/push/devices", json={"token": "ab" * 32, "kinds": ["whatsapp", "bogus"]})
+    assert r.json() == {"ok": True, "kinds": ["whatsapp"]}
+    sql = cur.execute.call_args[0][0]
+    assert "kinds_v" in sql  # registering stamps the current kinds version, so the backfill never reruns
+
+
+def test_internal_whatsapp_push_needs_the_shared_token(internal_client):
+    with patch.object(routes, "notify_user") as notify:
+        assert internal_client.post("/api/v1/push/internal/whatsapp", json=_NOTE).status_code == 403
+        bad = internal_client.post("/api/v1/push/internal/whatsapp", json=_NOTE, headers={"x-agent-turn-token": "nope"})
+        assert bad.status_code == 403
+    notify.assert_not_called()
+
+
+def test_internal_whatsapp_push_fails_closed_without_a_configured_secret(monkeypatch):
+    monkeypatch.delenv("DASHBOARD_AGENT_TURN_TOKEN", raising=False)
+    app = FastAPI()
+    app.include_router(routes.router)
+    r = TestClient(app).post("/api/v1/push/internal/whatsapp", json=_NOTE, headers={"x-agent-turn-token": ""})
+    assert r.status_code == 503
+
+
+def test_internal_whatsapp_push_sends_only_the_whatsapp_kind_and_hides_tokens(internal_client):
+    result = {"sent": 1, "failed": 0, "dead_tokens": ["cc" * 32]}
+    with patch.object(routes, "notify_user", return_value=result) as notify:
+        r = internal_client.post("/api/v1/push/internal/whatsapp", json=_NOTE, headers={"x-agent-turn-token": "s3cret-token"})
+    assert r.status_code == 200
+    assert r.json() == {"sent": 1, "failed": 0, "skipped": None}  # no device tokens leave the backend
+    notify.assert_called_once_with("u1", "whatsapp", "Samuel", "New WhatsApp message", "/crm")
+
+
+@pytest.mark.parametrize("url", ["https://evil.example/x", "//evil.example/x", "javascript:alert(1)", "/a b"])
+def test_internal_whatsapp_push_only_accepts_in_app_paths(internal_client, url):
+    r = internal_client.post(
+        "/api/v1/push/internal/whatsapp",
+        json={**_NOTE, "url": url},
+        headers={"x-agent-turn-token": "s3cret-token"},
+    )
+    assert r.status_code == 422
+
+
+def test_internal_whatsapp_push_rejects_oversized_text(internal_client):
+    r = internal_client.post(
+        "/api/v1/push/internal/whatsapp",
+        json={**_NOTE, "body": "x" * 500},
+        headers={"x-agent-turn-token": "s3cret-token"},
+    )
+    assert r.status_code == 422
