@@ -272,7 +272,8 @@ async def _only_approvals_not_seen_before_are_pushed_once():
     out = await sweeper.sweep_once(db, pending, notify)
     assert out["pushed"] == 1
     (args, kw), = calls
-    assert args[:3] == ("u1", "approvals", "Approval needed") and kw == {"url": "/inbox"}
+    assert args[:3] == ("u1", "approvals", "Approval needed") and kw["url"] == "/inbox"
+    assert kw["thread_id"] == "approval-b" and kw["category"] is None  # no agent type on this row: no buttons
     await sweeper.sweep_once(db, pending, notify)  # nothing new now
     assert len(calls) == 1
 
@@ -330,3 +331,89 @@ async def _empty_first_sweep_does_not_swallow_first_approval():
     out1 = await sweeper.sweep_once(db, pending, notify)
     assert out1 == {"users": 1, "pushed": 1}
     assert len(calls) == 1
+
+
+# ---- approve / deny from the notification --------------------------------
+
+from app.services import push_actions  # noqa: E402
+
+
+@pytest.fixture()
+def action_secret(monkeypatch):
+    monkeypatch.setenv("PUSH_ACTION_SECRET", "s3cret")
+
+
+def test_action_token_is_bound_to_its_approval_and_expires(action_secret):
+    t = push_actions.make_token("a1", "u1", "office_assistant", now=1000)
+    assert push_actions.verify_token(t, "a1", now=1001) == {"u": "u1", "t": "office_assistant"}
+    assert push_actions.verify_token(t, "a2", now=1001) is None  # another approval
+    assert push_actions.verify_token(t, "a1", now=1000 + push_actions.TTL_SECONDS + 1) is None  # expired
+    body, sig = t.split(".")
+    assert push_actions.verify_token(body + "." + sig[:-2] + "AA", "a1", now=1001) is None  # tampered
+    assert push_actions.verify_token("junk", "a1") is None
+
+
+def test_no_secret_means_no_token(monkeypatch):
+    monkeypatch.delenv("PUSH_ACTION_SECRET", raising=False)
+    monkeypatch.delenv("JWT_SECRET", raising=False)
+    assert push_actions.make_token("a", "u", "t") is None
+
+
+def test_each_new_approval_gets_its_own_push_with_buttons(action_secret):
+    asyncio.run(_each_new_approval_gets_its_own_push_with_buttons())
+
+
+async def _each_new_approval_gets_its_own_push_with_buttons():
+    db, calls = _Db(), []
+    state = {"rows": []}
+
+    async def pending(uid):
+        return state["rows"]
+
+    notify = lambda *a, **k: calls.append((a, k)) or {}  # noqa: E731
+    await sweeper.sweep_once(db, pending, notify)  # baseline
+    state["rows"] = [{**_row("a"), "_agent_type": "office_assistant"}, {**_row("b"), "_agent_type": "office_assistant"}]
+    out = await sweeper.sweep_once(db, pending, notify)
+    assert out["pushed"] == 2 and len(calls) == 2
+    for (args, kw), ref in zip(calls, ("a", "b")):
+        assert kw["category"] == "APPROVAL" and kw["data"]["approval_id"] == ref
+        assert push_actions.verify_token(kw["data"]["action_token"], ref)["t"] == "office_assistant"
+        assert "secret contents" not in str(args) + str(kw)
+
+
+def test_a_burst_is_one_summary_without_buttons(action_secret):
+    asyncio.run(_a_burst_is_one_summary_without_buttons())
+
+
+async def _a_burst_is_one_summary_without_buttons():
+    db, calls = _Db(), []
+    state = {"rows": []}
+
+    async def pending(uid):
+        return state["rows"]
+
+    notify = lambda *a, **k: calls.append((a, k)) or {}  # noqa: E731
+    await sweeper.sweep_once(db, pending, notify)
+    state["rows"] = [{**_row(c), "_agent_type": "x"} for c in "abcd"]
+    await sweeper.sweep_once(db, pending, notify)
+    (args, kw), = calls
+    assert args[2] == "4 approvals waiting" and "category" not in kw
+
+
+def test_decide_rejects_a_bad_token_and_resolves_with_a_good_one(client, action_secret):
+    from app.routes import agent_approvals
+
+    assert client.post("/api/v1/push/approvals/a1/decide", json={"decision": "approve", "token": "nope"}).status_code == 403
+    token = push_actions.make_token("a1", "u9", "office_assistant")
+    assert client.post("/api/v1/push/approvals/a1/decide", json={"decision": "maybe", "token": token}).status_code == 400
+    assert client.post("/api/v1/push/approvals/a2/decide", json={"decision": "deny", "token": token}).status_code == 403
+    seen = {}
+
+    async def fake_resolve(approval_id, body, user):
+        seen.update(id=approval_id, decision=body.decision, agent=body.agent_type, user=user)
+        return {"success": True, "outcome": "approved"}
+
+    with patch.object(agent_approvals, "resolve_approval", fake_resolve):
+        r = client.post("/api/v1/push/approvals/a1/decide", json={"decision": "approve", "token": token})
+    assert r.status_code == 200 and r.json()["success"] is True
+    assert seen == {"id": "a1", "decision": "approve", "agent": "office_assistant", "user": {"user_id": "u9"}}

@@ -26,13 +26,15 @@ import re
 from typing import Awaitable, Callable, Optional
 
 from app.routes import agent_approvals, push_devices
-from app.services import push_service
+from app.services import push_actions, push_service
 
 logger = logging.getLogger(__name__)
 
 _LOCK_KEY = 7_021_004_002
 _KIND = "approvals"
 _KEEP_DAYS = 30
+_MAX_ACTIONABLE = 3
+_CATEGORY = "APPROVAL"
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS product.push_notified (
@@ -72,6 +74,15 @@ def message_for(new_rows: list[dict]) -> tuple[str, str]:
         return "Approval needed", describe_tool(str(new_rows[0].get("tool_name") or "an action"))
     first = describe_tool(str(new_rows[0].get("tool_name") or "an action"))
     return f"{len(new_rows)} approvals waiting", f"{first} and {len(new_rows) - 1} more"
+
+
+def _actions_for(row: dict, user_id: str) -> tuple[Optional[dict], Optional[str]]:
+    """Payload keys + category for the Approve / Deny buttons; (None, None) when no key is configured."""
+    agent_type = str(row.get("_agent_type") or "")
+    token = push_actions.make_token(str(row["id"]), user_id, agent_type) if agent_type else None
+    if not token:
+        return None, None
+    return {"approval_id": str(row["id"]), "action_token": token}, _CATEGORY
 
 
 def _ensure_schema(conn) -> None:
@@ -154,8 +165,16 @@ async def sweep_once(
             if first_sight or not fresh_ids:
                 continue
             new_rows = [r for r in rows if str(r["id"]) in fresh_ids]
+            if len(new_rows) <= _MAX_ACTIONABLE:
+                # One push per approval so each carries its own Approve / Deny buttons.
+                for row in new_rows:
+                    title, body = message_for([row])
+                    data, category = _actions_for(row, user_id)
+                    await asyncio.to_thread(notify_fn, user_id, _KIND, title, body, url="/inbox", data=data, category=category, thread_id=f"approval-{row['id']}")
+                    stats["pushed"] += 1
+                continue
             title, body = message_for(new_rows)
-            # Sends over the network; keep it off the event loop.
+            # A burst: one summary that opens the Inbox (buttons for a pile of decisions would be a trap).
             await asyncio.to_thread(notify_fn, user_id, _KIND, title, body, url="/inbox")
             stats["pushed"] += 1
         with conn.cursor() as cur:
