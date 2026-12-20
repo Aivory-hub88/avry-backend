@@ -156,7 +156,7 @@ def test_notify_user_without_apns_config_is_a_quiet_noop(monkeypatch):
 
 def test_notify_user_revokes_dead_tokens(key):
     conn, cur = _fake_conn()
-    cur.fetchall.return_value = [("cc" * 32, "production")]
+    cur.fetchall.return_value = [("cc" * 32, "production", None)]
     dead = {"sent": 0, "failed": 1, "dead_tokens": ["cc" * 32]}
     with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"), \
          patch.object(routes.push_service, "send_to_devices", return_value=dead):
@@ -483,3 +483,54 @@ def test_decide_rejects_a_bad_token_and_resolves_with_a_good_one(client, action_
         r = client.post("/api/v1/push/approvals/a1/decide", json={"decision": "approve", "token": token})
     assert r.status_code == 200 and r.json()["success"] is True
     assert seen == {"id": "a1", "decision": "approve", "agent": "office_assistant", "user": {"user_id": "u9"}}
+
+
+def test_live_activity_start_payload_matches_the_app():
+    p = routes.push_service.build_live_activity_start("Approval needed", "Gmail", "pa_1", "tok", now=1700000000)
+    aps = p["aps"]
+    assert aps["event"] == "start" and aps["timestamp"] == 1700000000
+    assert aps["attributes-type"] == "ApprovalAttributes"  # the Swift type name
+    assert aps["attributes"] == {"approvalId": "pa_1", "token": "tok"}
+    assert aps["content-state"] == {"title": "Approval needed", "detail": "Gmail", "status": "pending"}
+
+
+def test_live_activity_is_sent_only_to_devices_with_a_start_token(key):
+    conn, cur = _fake_conn()
+    cur.fetchall.return_value = [("aa" * 32, "production", "11" * 32), ("bb" * 32, "production", None)]
+    ok = {"sent": 2, "failed": 0, "dead_tokens": []}
+    la = {"title": "t", "detail": "d", "approval_id": "pa_1", "action_token": "tok"}
+    with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"), \
+         patch.object(routes.push_service, "send_to_devices", return_value=dict(ok)), \
+         patch.object(routes.push_service, "send_live_activity_start", return_value=(True, None)) as start:
+        out = routes.notify_user("u1", "approvals", "t", "b", live_activity=la)
+    assert out["live_activities"] == {"started": 1, "failed": 0}
+    assert start.call_count == 1 and start.call_args[0][1] == "11" * 32
+
+
+def test_live_activity_failure_never_breaks_the_alert(key):
+    conn, cur = _fake_conn()
+    cur.fetchall.return_value = [("aa" * 32, "production", "11" * 32)]
+    la = {"title": "t", "detail": "d", "approval_id": "pa_1", "action_token": "tok"}
+    with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"), \
+         patch.object(routes.push_service, "send_to_devices", return_value={"sent": 1, "failed": 0, "dead_tokens": []}), \
+         patch.object(routes.push_service, "send_live_activity_start", side_effect=RuntimeError("boom")):
+        out = routes.notify_user("u1", "approvals", "t", "b", live_activity=la)
+    assert out["sent"] == 1 and out["live_activities"] == {"started": 0, "failed": 1}
+
+
+def test_register_live_activity_token_is_scoped_to_the_caller(client):
+    conn, cur = _fake_conn()
+    cur.rowcount = 1
+    with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"):
+        r = client.put("/api/v1/push/devices/live-activity", json={"token": "AB" * 32, "live_activity_token": "cd" * 32})
+    assert r.status_code == 200
+    sql, args = cur.execute.call_args[0]
+    assert "user_id = %s" in sql and args == ("cd" * 32, "ab" * 32, "u1")
+
+
+def test_register_live_activity_token_404_for_an_unknown_device(client):
+    conn, cur = _fake_conn()
+    cur.rowcount = 0
+    with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"):
+        r = client.put("/api/v1/push/devices/live-activity", json={"token": "ab" * 32, "live_activity_token": "cd" * 32})
+    assert r.status_code == 404

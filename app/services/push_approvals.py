@@ -170,7 +170,8 @@ async def sweep_once(
                 for row in new_rows:
                     title, body = message_for([row])
                     data, category = _actions_for(row, user_id)
-                    await asyncio.to_thread(notify_fn, user_id, _KIND, title, body, url="/inbox", data=data, category=category, thread_id=f"approval-{row['id']}")
+                    la = {"title": title, "detail": body, "approval_id": data["approval_id"], "action_token": data["action_token"]} if data else None
+                    await asyncio.to_thread(notify_fn, user_id, _KIND, title, body, url="/inbox", data=data, category=category, thread_id=f"approval-{row['id']}", live_activity=la)
                     stats["pushed"] += 1
                 continue
             title, body = message_for(new_rows)

@@ -56,6 +56,7 @@ UPDATE product.push_devices
    SET kinds = kinds || ARRAY['whatsapp'], kinds_v = 2
  WHERE kinds_v < 2 AND cardinality(kinds) > 0 AND NOT ('whatsapp' = ANY(kinds));
 UPDATE product.push_devices SET kinds_v = 2 WHERE kinds_v < 2;
+ALTER TABLE product.push_devices ADD COLUMN IF NOT EXISTS la_start_token TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS push_devices_token_idx ON product.push_devices (token);
 CREATE INDEX IF NOT EXISTS push_devices_user_idx ON product.push_devices (user_id) WHERE status = 'active';
 """
@@ -130,6 +131,33 @@ def register_device(body: RegisterDevice, user: dict = Depends(get_current_user_
     return {"ok": True, "kinds": kinds}
 
 
+class LiveActivityToken(BaseModel):
+    token: str  # this device's APNs token (identifies the row)
+    live_activity_token: str  # the push-to-start token iOS issued for approval Live Activities
+
+
+@router.put("/devices/live-activity")
+def register_live_activity_token(body: LiveActivityToken, user: dict = Depends(get_current_user_payload)):
+    token = _check_token(body.token)
+    la = _check_token(body.live_activity_token)
+    conn = _connect()
+    try:
+        _ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE product.push_devices SET la_start_token = %s, last_seen_at = now()"
+                " WHERE token = %s AND user_id = %s AND status = 'active'",
+                (la, token, user["user_id"]),
+            )
+            found = cur.rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    if not found:
+        raise HTTPException(status_code=404, detail="Device not registered")
+    return {"ok": True}
+
+
 @router.post("/devices/revoke")
 def revoke_device(body: RevokeDevice, user: dict = Depends(get_current_user_payload)):
     token = _check_token(body.token)
@@ -179,7 +207,36 @@ def list_devices(user: dict = Depends(get_current_user_payload)):
     }
 
 
-def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[str] = None, data: Optional[dict] = None, category: Optional[str] = None, thread_id: Optional[str] = None) -> dict:
+def _start_live_activities(devices: list, la: dict) -> dict:
+    """Start the approval Live Activity on every device that has a push-to-start token. The normal alert was
+    already sent, so a failure here costs only the Lock Screen buttons, never the notification."""
+    out = {"started": 0, "failed": 0}
+    targets = [d for d in devices if d.get("la")]
+    if not targets:
+        return out
+    payload = push_service.build_live_activity_start(la["title"], la["detail"], la["approval_id"], la["action_token"])
+    import httpx
+
+    client = httpx.Client(http2=True, timeout=10.0)
+    try:
+        for d in targets:
+            try:
+                ok, reason = push_service.send_live_activity_start(client, d["la"], d.get("environment", "production"), payload)
+            except Exception as exc:
+                logger.warning("push: live activity start failed: %s", exc)
+                out["failed"] += 1
+                continue
+            if ok:
+                out["started"] += 1
+            else:
+                out["failed"] += 1
+                logger.warning("push: APNs refused a live activity start (%s): %s", d.get("environment"), reason)
+    finally:
+        client.close()
+    return out
+
+
+def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[str] = None, data: Optional[dict] = None, category: Optional[str] = None, thread_id: Optional[str] = None, live_activity: Optional[dict] = None) -> dict:
     """Push to every active device of `user_id` that has `kind` switched on. Never raises:
     a failed push must not break the action that caused it."""
     if kind not in KINDS:
@@ -195,14 +252,16 @@ def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[st
         _ensure_schema(conn)
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT token, environment FROM product.push_devices"
+                "SELECT token, environment, la_start_token FROM product.push_devices"
                 " WHERE user_id = %s AND status = 'active' AND %s = ANY(kinds)",
                 (user_id, kind),
             )
-            devices = [{"token": t, "environment": e} for t, e in cur.fetchall()]
+            devices = [{"token": t, "environment": e, "la": la} for t, e, la in cur.fetchall()]
         extra = {**({"url": url} if url else {}), **(data or {})}
         payload = push_service.build_payload(title, body, extra or None, thread_id=thread_id or kind, category=category)
         result = push_service.send_to_devices(devices, payload)
+        if live_activity and result.get("skipped") != "not_configured":
+            result["live_activities"] = _start_live_activities(devices, live_activity)
         if result["dead_tokens"]:
             with conn.cursor() as cur:
                 cur.execute(
