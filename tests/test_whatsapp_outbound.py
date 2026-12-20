@@ -555,6 +555,38 @@ class ApprovalFlowTest(Base):
         self.assertEqual(self.o.get_approval("user_1", aid)["status"], "pending")
 
 
+class ReadEndpointsTest(Base):
+    def test_agents_log_and_state_for_the_dashboard(self):
+        self.o.set_agent_enabled("user_2", AGENT, True)
+        self.assertEqual(self.o.agents_enabled("user_1"), {AGENT: True})
+        self.assertEqual(self.o.agents_enabled("nobody"), {})
+        self.assertEqual(self.o.pause_state(), {"paused": False, "reason": None, "at": None})
+        self.o.set_paused(True, "quality")
+        self.assertEqual(self.o.pause_state()["reason"], "quality")
+
+    def test_log_is_own_rows_only_without_text_or_numbers(self):
+        self.open_window()
+        self.send(text=SECRET_TEXT)
+        self.send(text=SECRET_TEXT, approval_id="")
+        other = self.o.add_contact("user_2", "Budi", "+62 811 1111 1111", True)
+        self.o._log(status="sent", user_id="user_2", agent_type=AGENT, contact_id=other["contact_id"])
+        rows = self.o.log_entries("user_1")
+        self.assertEqual(sorted(r["status"] for r in rows), ["rejected", "sent"])
+        self.assertTrue(all(r["contact_name"] == "Samuel" for r in rows))
+        blob = json.dumps(rows)
+        self.assertNotIn("rahasia", blob)
+        self.assertNotIn(WA, blob)
+        self.assertEqual(len(self.o.log_entries("user_1", 1)), 1)
+
+    def test_window_open_follows_the_last_inbound_message(self):
+        self.assertFalse(self.o.window_open(self.contact))
+        self.open_window()
+        self.assertTrue(self.o.window_open(self.o.get_contact(self.contact["contact_id"])))
+        old = dict(self.contact, last_inbound_at=(datetime.utcnow() - timedelta(hours=25)).isoformat())
+        self.assertFalse(self.o.window_open(old))
+        self.assertFalse(self.o.window_open(dict(self.contact, last_inbound_at="garbage")))
+
+
 class InboundTest(Base):
     def test_a_message_from_a_contact_opens_the_window(self):
         self.assertIsNone(self.o.get_contact(self.contact["contact_id"])["last_inbound_at"])
@@ -722,6 +754,7 @@ class RouteLayerTest(unittest.TestCase):
         contact = {"contact_id": "a" * 32, "name": "Samuel", "wa_id": WA, "opted_out": False, "last_inbound_at": None, "created_at": "t"}
         with mock.patch.object(route, "outbound") as out:
             out.list_contacts.return_value = [contact]
+            out.window_open.return_value = False
             res = route.list_contacts({"user_id": "user_1"})["contacts"][0]
         self.assertNotIn("wa_id", res)
         self.assertNotIn(WA, json.dumps(res))
