@@ -135,6 +135,7 @@ class WhatsAppService:
         # Reuse the Telegram engine for the agent turn, approvals and user lookup.
         self.tg = telegram or TelegramService(db_service)
         self._seen = _SeenIds()
+        self.chat_decision_hook = None  # set by the outbound module: Ya/Batal for a waiting contact-send card
 
     # ------------------------------------------------------------------ config
     @staticmethod
@@ -480,6 +481,12 @@ class WhatsAppService:
         try:
             raw = (msg.get("text") or "").strip()
             if raw and (msg.get("type") or "text") in ("text", "button", "interactive"):
+                # A "Ya"/"Batal" may answer a waiting contact-send card (phase 2 of the outbound design).
+                if self.chat_decision_hook:
+                    reply = self.chat_decision_hook(binding, raw)
+                    if reply is not None:
+                        self.send_text(wa_id, reply)
+                        return
                 handled = self.tg._try_conversational_approval(binding, raw)
                 if handled is not None:
                     self.send_text(wa_id, handled["reply"])

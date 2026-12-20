@@ -5,6 +5,7 @@ Run: JWT_SECRET=... python3 -m pytest tests/test_whatsapp_outbound.py
 """
 import json
 import sys
+import uuid
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -21,9 +22,30 @@ USER = {"user_id": "user_1", "tier": "business", "is_active": True, "account_typ
 NUMBER = "+62 812-3456-7890"
 WA = "6281234567890"
 AGENT = "leads_qualifier"
-APPROVED = {"approved_by": "user_1", "approval_id": "appr_1"}
 SECRET_TEXT = "harga paket enterprise Rp 99.000.000 rahasia"
 TEMPLATES = "followup_utility|id|2;reminder|id|1"
+
+
+def grant(o, tenant, agent, contact_id, text=None, template=None, status="approved", expires=None, by=None):
+    """Store an approval row as if the owner had decided it (without sending)."""
+    now = datetime.utcnow()
+    row = {
+        "approval_id": uuid.uuid4().hex, "user_id": tenant, "agent_type": agent, "contact_id": contact_id,
+        "contact_name": "Samuel", "status": status, "text": text, "template": template,
+        "message_hash": wo.message_fingerprint(tenant, agent, contact_id, text, template),
+        "estimate": {"amount": 356.65}, "created_at": now.isoformat(),
+        "expires_at": (expires or now + timedelta(minutes=30)).isoformat(),
+        "decided_by": by or tenant, "decided_at": now.isoformat(), "result": None,
+    }
+    o.db.save_json(wo.APPROVALS, row["approval_id"], row)
+    return row["approval_id"]
+
+
+def send_as(o, tenant, agent, contact_id, text=None, template=None, **kw):
+    """send() with a matching, approved approval unless the test passes its own approval_id."""
+    if "approval_id" not in kw:
+        kw["approval_id"] = grant(o, tenant, agent, contact_id, text, template)
+    return o.send(tenant_user_id=tenant, agent_type=agent, contact_id=contact_id, text=text, template=template, **kw)
 
 
 def make(addon=True, active=True, env=None):
@@ -52,8 +74,10 @@ class Base(unittest.TestCase):
         self.contact = self.o.add_contact("user_1", "Samuel", NUMBER, True)
 
     def send(self, **kw):
-        args = dict(tenant_user_id="user_1", agent_type=AGENT, contact_id=self.contact["contact_id"], text="Halo Samuel", **APPROVED)
+        args = dict(tenant_user_id="user_1", agent_type=AGENT, contact_id=self.contact["contact_id"], text="Halo Samuel")
         args.update(kw)
+        if "approval_id" not in args:
+            args["approval_id"] = grant(self.o, args["tenant_user_id"], args["agent_type"], args["contact_id"], args.get("text"), args.get("template"))
         return self.o.send(**args)
 
     def open_window(self):
@@ -108,19 +132,19 @@ class RejectionTest(Base):
         self.o.wa.send_template.assert_not_called()
 
     def test_needs_an_approval(self):
-        self.assertRejected(self.send(approved_by=None), wo.APPROVAL_REQUIRED)
         self.assertRejected(self.send(approval_id=""), wo.APPROVAL_REQUIRED)
+        self.assertRejected(self.send(approval_id=None), wo.APPROVAL_REQUIRED)
 
     def test_inactive_subscription(self):
         o = make(active=False)
         c = o.add_contact("user_1", "S", NUMBER, True)
-        out = o.send(tenant_user_id="user_1", agent_type=AGENT, contact_id=c["contact_id"], text="x", **APPROVED)
+        out = send_as(o, "user_1", AGENT, c["contact_id"], "x")
         self.assertEqual(out["code"], wo.ACCOUNT_INACTIVE)
 
     def test_addon_off(self):
         o = make(addon=False)
         c = o.add_contact("user_1", "S", NUMBER, True)
-        out = o.send(tenant_user_id="user_1", agent_type=AGENT, contact_id=c["contact_id"], text="x", **APPROVED)
+        out = send_as(o, "user_1", AGENT, c["contact_id"], "x")
         self.assertEqual(out["code"], wo.ADDON_OFF)
         o.wa.send_text.assert_not_called()
 
@@ -197,7 +221,7 @@ class RejectionTest(Base):
             self.o.wa.send_text.reset_mock()
             self.o.wa.set_addon("user_2", True)
             self.o.set_agent_enabled("user_2", AGENT, True)
-            out = self.o.send(tenant_user_id="user_2", agent_type=AGENT, contact_id=other_tenant["contact_id"], text="x", **APPROVED)
+            out = send_as(self.o, "user_2", AGENT, other_tenant["contact_id"], "x")
         self.assertRejected(out, wo.LIMIT_GLOBAL)
 
 
@@ -263,14 +287,272 @@ class AuditLogTest(Base):
     def test_every_outcome_is_logged_without_the_message_text(self):
         self.open_window()
         self.send(text=SECRET_TEXT)  # sent
-        self.send(text=SECRET_TEXT, approved_by=None)  # rejected
+        self.send(text=SECRET_TEXT, approval_id="")  # rejected
         self.o.wa.send_text.return_value = False
         self.send(text=SECRET_TEXT)  # failed
         rows = self.log()
         self.assertEqual(sorted(r["status"] for r in rows), ["failed", "rejected", "sent"])
         self.assertNotIn("rahasia", json.dumps(rows))
         sent = next(r for r in rows if r["status"] == "sent")
-        self.assertEqual((sent["user_id"], sent["agent_type"], sent["approved_by"], sent["approval_id"]), ("user_1", AGENT, "user_1", "appr_1"))
+        self.assertEqual((sent["user_id"], sent["agent_type"], sent["approved_by"]), ("user_1", AGENT, "user_1"))
+        self.assertEqual(len(sent["approval_id"]), 32)
+
+
+class ApprovalVerificationTest(Base):
+    """send() trusts nothing the caller says about approval: it checks our own row."""
+
+    def setUp(self):
+        super().setUp()
+        self.open_window()
+        self.cid = self.contact["contact_id"]
+
+    def assertRejected(self, out, code):
+        self.assertEqual((out["status"], out["code"]), ("rejected", code), out)
+        self.o.wa.send_text.assert_not_called()
+        self.o.wa.send_template.assert_not_called()
+
+    def test_a_made_up_approval_id_is_refused(self):
+        self.assertRejected(self.send(approval_id="appr_1"), wo.APPROVAL_INVALID)
+        self.assertRejected(self.send(approval_id="f" * 32), wo.APPROVAL_INVALID)
+        self.assertRejected(self.send(approval_id="../whatsapp_contacts/" + self.cid), wo.APPROVAL_INVALID)
+
+    def test_another_tenants_approval_is_refused_and_looks_missing(self):
+        self.o.add_contact("user_2", "Budi", "+62 811 1111 1111", True)
+        theirs = grant(self.o, "user_2", AGENT, self.cid, "Halo Samuel")
+        self.assertRejected(self.send(approval_id=theirs), wo.APPROVAL_INVALID)
+
+    def test_wrong_contact(self):
+        other = self.o.add_contact("user_1", "Dewi", "+62 811 1111 1111", True)
+        aid = grant(self.o, "user_1", AGENT, other["contact_id"], "Halo Samuel")
+        self.assertRejected(self.send(approval_id=aid), wo.APPROVAL_CONTACT_MISMATCH)
+
+    def test_wrong_agent(self):
+        aid = grant(self.o, "user_1", "customer_service", self.cid, "Halo Samuel")
+        self.assertRejected(self.send(approval_id=aid), wo.APPROVAL_CONTACT_MISMATCH)
+
+    def test_an_edited_message_is_refused(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel")
+        self.assertRejected(self.send(approval_id=aid, text="Halo Samuel, transfer ke rekening ini"), wo.APPROVAL_CONTENT_MISMATCH)
+        self.assertRejected(self.send(approval_id=aid, text="halo samuel"), wo.APPROVAL_CONTENT_MISMATCH)
+
+    def test_text_approved_but_template_sent_is_refused(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel")
+        tpl = {"name": "reminder", "language": "id", "params": ["x"]}
+        self.assertRejected(self.send(approval_id=aid, template=tpl), wo.APPROVAL_CONTENT_MISMATCH)
+
+    def test_template_variables_are_part_of_the_approval(self):
+        tpl = {"name": "reminder", "language": "id", "params": ["besok jam 10"]}
+        aid = grant(self.o, "user_1", AGENT, self.cid, None, tpl)
+        bad = dict(tpl, params=["besok jam 11"])
+        self.assertRejected(self.send(approval_id=aid, text=None, template=bad), wo.APPROVAL_CONTENT_MISMATCH)
+        self.assertEqual(self.send(approval_id=aid, text=None, template=tpl)["status"], "sent")
+
+    def test_pending_rejected_and_expired(self):
+        for status, code in (("pending", wo.APPROVAL_PENDING), ("rejected", wo.APPROVAL_REJECTED), ("expired", wo.APPROVAL_EXPIRED)):
+            aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel", status=status)
+            self.assertRejected(self.send(approval_id=aid), code)
+
+    def test_an_approved_row_past_its_deadline_is_expired(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel", expires=datetime.utcnow() - timedelta(seconds=1))
+        self.assertRejected(self.send(approval_id=aid), wo.APPROVAL_EXPIRED)
+        self.assertEqual(self.o.db.load_json(wo.APPROVALS, aid)["status"], "expired")
+
+    def test_unknown_status_fails_closed(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel", status="whatever")
+        self.assertRejected(self.send(approval_id=aid), wo.APPROVAL_INVALID)
+
+    def test_approved_by_from_the_caller_is_ignored(self):
+        with self.assertRaises(TypeError):
+            self.o.send(tenant_user_id="user_1", agent_type=AGENT, contact_id=self.cid, text="x", approved_by="user_1", approval_id="y")
+
+    def test_single_use_replay_is_refused(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel")
+        self.assertEqual(self.send(approval_id=aid)["status"], "sent")
+        self.o.wa.send_text.reset_mock()
+        self.assertRejected(self.send(approval_id=aid), wo.APPROVAL_USED)
+
+    def test_a_failed_send_still_spends_the_approval(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel")
+        self.o.wa.send_text.return_value = False
+        self.assertEqual(self.send(approval_id=aid)["status"], "failed")
+        self.o.wa.send_text.reset_mock()
+        self.o.wa.send_text.return_value = True
+        self.assertRejected(self.send(approval_id=aid), wo.APPROVAL_USED)
+
+    def test_a_refusal_before_the_send_does_not_spend_it(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel")
+        self.o.set_paused(True, "quality")
+        self.assertRejected(self.send(approval_id=aid), wo.KILL_SWITCH)
+        self.o.set_paused(False)
+        self.assertEqual(self.send(approval_id=aid)["status"], "sent")
+
+    def test_the_marker_is_atomic(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, "Halo Samuel")
+        self.assertTrue(self.o._consume(aid))
+        self.assertFalse(self.o._consume(aid))
+
+    def test_the_body_is_wiped_once_the_approval_is_spent(self):
+        aid = grant(self.o, "user_1", AGENT, self.cid, SECRET_TEXT)
+        self.send(approval_id=aid, text=SECRET_TEXT)
+        row = self.o.db.load_json(wo.APPROVALS, aid)
+        self.assertEqual((row["status"], row["text"], row["result"]["status"]), ("used", None, "sent"))
+        self.assertNotIn("rahasia", json.dumps(self.log()))
+
+
+class ApprovalFlowTest(Base):
+    """Create -> owner sees name/message/estimate -> decide -> true result back to the owner."""
+
+    def setUp(self):
+        super().setUp()
+        self.open_window()
+        self.cid = self.contact["contact_id"]
+        self.o.wa.list_bindings = mock.Mock(return_value=[{"user_id": "user_1", "agent_type": AGENT, "wa_id": "628999", "last_inbound_at": "x"}])
+        self.o.wa.send_to_binding = mock.Mock(return_value=True)
+
+    def create(self, text="Halo Samuel"):
+        return self.o.create_approval(tenant_user_id="user_1", agent_type=AGENT, contact_id=self.cid, text=text)
+
+    def test_creating_shows_the_owner_the_name_message_and_cost_but_not_the_number(self):
+        out = self.create()
+        self.assertEqual(out["status"], "pending")
+        prompt = out["owner_prompt"]
+        self.assertIn("Samuel", prompt)
+        self.assertIn("Halo Samuel", prompt)
+        self.assertIn("356.65", prompt)
+        self.assertNotIn(WA, prompt)
+        self.o.wa.send_to_binding.assert_called_once()
+        self.o.wa.send_text.assert_not_called()  # nothing went to the contact
+        pub = self.o.public_approval(self.o.get_approval("user_1", out["approval_id"]))
+        self.assertNotIn(WA, json.dumps(pub))
+        self.assertEqual(pub["contact_name"], "Samuel")
+
+    def test_creating_is_refused_for_unknown_contact_other_tenant_and_agent_off(self):
+        other = self.o.add_contact("user_2", "Budi", "+62 811 1111 1111", True)
+        for kw, code in (
+            (dict(contact_id="f" * 32), wo.UNKNOWN_CONTACT),
+            (dict(contact_id=other["contact_id"]), wo.UNKNOWN_CONTACT),
+            (dict(agent_type="customer_service"), wo.AGENT_OFF),
+            (dict(text="  "), wo.BAD_MESSAGE),
+        ):
+            args = dict(tenant_user_id="user_1", agent_type=AGENT, contact_id=self.cid, text="x")
+            args.update(kw)
+            self.assertEqual(self.o.create_approval(**args)["code"], code)
+
+    def test_creating_outside_the_window_without_a_template_is_refused_up_front(self):
+        o = make()
+        c = o.add_contact("user_1", "Dewi", "+62 811 1111 1111", True)
+        out = o.create_approval(tenant_user_id="user_1", agent_type=AGENT, contact_id=c["contact_id"], text="x")
+        self.assertEqual(out["code"], wo.TEMPLATE_UNAVAILABLE)
+
+    def test_too_many_pending_cards(self):
+        with mock.patch.dict("os.environ", {"WA_OUTBOUND_MAX_PENDING": "2"}):
+            self.create("a"); self.create("b")
+            self.assertEqual(self.create("c")["code"], wo.TOO_MANY_PENDING)
+
+    def test_approve_sends_and_tells_the_owner_it_was_sent(self):
+        aid = self.create()["approval_id"]
+        out = self.o.decide("user_1", aid, "approve")
+        self.assertEqual(out["status"], "sent")
+        self.o.wa.send_text.assert_called_once_with(WA, "Halo Samuel")
+        self.assertIn("terkirim", out["reply"])
+        self.assertEqual(self.o.wa.send_to_binding.call_args_list[-1].args[1], out["reply"])
+        self.assertEqual(self.o.get_approval("user_1", aid)["result"]["status"], "sent")
+
+    def test_approve_twice_sends_once(self):
+        aid = self.create()["approval_id"]
+        self.o.decide("user_1", aid, "approve")
+        again = self.o.decide("user_1", aid, "approve")
+        self.assertEqual(again["status"], "rejected")
+        self.assertEqual(self.o.wa.send_text.call_count, 1)
+        self.assertNotIn("terkirim.", again["reply"])
+
+    def test_reject_sends_nothing_and_says_so(self):
+        aid = self.create()["approval_id"]
+        out = self.o.decide("user_1", aid, "reject")
+        self.assertIn("dibatalkan", out["reply"])
+        self.o.wa.send_text.assert_not_called()
+        self.assertEqual(self.o.send(tenant_user_id="user_1", agent_type=AGENT, contact_id=self.cid, text="Halo Samuel", approval_id=aid)["code"], wo.APPROVAL_REJECTED)
+
+    def test_only_the_owner_can_decide(self):
+        aid = self.create()["approval_id"]
+        out = self.o.decide("user_2", aid, "approve")
+        self.assertEqual(out["code"], wo.APPROVAL_INVALID)
+        self.o.wa.send_text.assert_not_called()
+        self.assertEqual(self.o.get_approval("user_1", aid)["status"], "pending")
+
+    def test_approving_after_the_checks_now_fail_reports_not_sent(self):
+        aid = self.create()["approval_id"]
+        self.o.on_inbound(WA, "STOP")
+        out = self.o.decide("user_1", aid, "approve")
+        self.assertEqual((out["status"], out["code"]), ("rejected", wo.OPTED_OUT))
+        self.assertIn("tidak dikirim", out["reply"])
+        self.assertNotIn("terkirim", out["reply"].replace("tidak dikirim", ""))
+        self.o.wa.send_text.assert_not_called()
+        self.assertEqual(self.o.get_approval("user_1", aid)["status"], "rejected")  # the yes is not left lying around
+
+    def test_a_failed_send_is_reported_as_failed(self):
+        aid = self.create()["approval_id"]
+        self.o.wa.send_text.return_value = False
+        out = self.o.decide("user_1", aid, "approve")
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("gagal", out["reply"])
+        self.assertNotIn("sudah terkirim", out["reply"])
+
+    def test_approving_an_expired_card_is_refused(self):
+        aid = self.create()["approval_id"]
+        row = self.o.db.load_json(wo.APPROVALS, aid)
+        row["expires_at"] = (datetime.utcnow() - timedelta(hours=1)).isoformat()
+        self.o.db.save_json(wo.APPROVALS, aid, row)
+        out = self.o.decide("user_1", aid, "approve")
+        self.assertEqual(out["code"], wo.APPROVAL_EXPIRED)
+        self.o.wa.send_text.assert_not_called()
+
+    def test_edit_changes_the_hash_and_needs_a_new_yes(self):
+        aid = self.create("Halo Samuel")["approval_id"]
+        before = self.o.get_approval("user_1", aid)["message_hash"]
+        row = self.o.edit_approval("user_1", aid, "Halo Samuel, besok ya")
+        self.assertEqual(row["status"], "pending")
+        self.assertNotEqual(row["message_hash"], before)
+        self.o.wa.send_text.assert_not_called()
+        self.o.decide("user_1", aid, "approve")
+        self.o.wa.send_text.assert_called_once_with(WA, "Halo Samuel, besok ya")
+
+    def test_edit_is_owner_only_and_pending_only(self):
+        aid = self.create()["approval_id"]
+        with self.assertRaises(LookupError):
+            self.o.edit_approval("user_2", aid, "x")
+        self.o.decide("user_1", aid, "reject")
+        with self.assertRaises(LookupError):
+            self.o.edit_approval("user_1", aid, "x")
+
+    def test_ya_in_the_owners_chat_approves_the_newest_card(self):
+        self.o.wa.tg._get_waiting_pending.return_value = None
+        aid = self.create()["approval_id"]
+        reply = self.o.try_chat_decision({"user_id": "user_1", "agent_type": AGENT}, "Ya")
+        self.assertIn("terkirim", reply)
+        self.assertEqual(self.o.get_approval("user_1", aid)["status"], "used")
+
+    def test_batal_in_chat_cancels_and_other_text_is_ignored(self):
+        self.o.wa.tg._get_waiting_pending.return_value = None
+        aid = self.create()["approval_id"]
+        b = {"user_id": "user_1", "agent_type": AGENT}
+        self.assertIsNone(self.o.try_chat_decision(b, "tolong kirim juga ke Dewi"))
+        self.assertIn("dibatalkan", self.o.try_chat_decision(b, "Batal"))
+        self.assertEqual(self.o.get_approval("user_1", aid)["status"], "rejected")
+        self.o.wa.send_text.assert_not_called()
+
+    def test_ya_in_chat_does_not_cross_agents_or_tenants(self):
+        self.o.wa.tg._get_waiting_pending.return_value = None
+        self.create()
+        self.assertIsNone(self.o.try_chat_decision({"user_id": "user_1", "agent_type": "customer_service"}, "Ya"))
+        self.assertIsNone(self.o.try_chat_decision({"user_id": "user_2", "agent_type": AGENT}, "Ya"))
+        self.o.wa.send_text.assert_not_called()
+
+    def test_a_newer_gateway_approval_keeps_the_bare_ya(self):
+        aid = self.create()["approval_id"]
+        self.o.wa.tg._get_waiting_pending.return_value = {"pending_id": "pa_x", "created_at": "2999-01-01T00:00:00"}
+        self.assertIsNone(self.o.try_chat_decision({"user_id": "user_1", "agent_type": AGENT}, "Ya"))
+        self.assertEqual(self.o.get_approval("user_1", aid)["status"], "pending")
 
 
 class InboundTest(Base):
@@ -312,7 +594,7 @@ class RouteLayerTest(unittest.TestCase):
         app = FastAPI()
         app.include_router(route.router)
         c = TestClient(app)
-        body = {"tenant_user_id": "u", "agent_type": AGENT, "contact_id": "x", "text": "hi", **APPROVED}
+        body = {"tenant_user_id": "u", "agent_type": AGENT, "contact_id": "x", "text": "hi", "approval_id": "x"}
         with mock.patch.dict("os.environ", {"DASHBOARD_AGENT_TURN_TOKEN": "tok"}), mock.patch.object(route, "outbound") as out:
             for path, method, payload in (("/api/v1/whatsapp/internal/outbound", c.post, body), ("/api/v1/whatsapp/internal/outbound/pause", c.put, {"paused": True})):
                 self.assertEqual(method(path, json=payload).status_code, 403)
@@ -322,6 +604,43 @@ class RouteLayerTest(unittest.TestCase):
             out.send.return_value = {"status": "sent"}
             r = c.post("/api/v1/whatsapp/internal/outbound", json=body, headers={"x-agent-turn-token": "tok"})
         self.assertEqual((r.status_code, r.json()), (200, {"status": "sent"}))
+
+    def test_creating_an_approval_needs_the_shared_token_and_decisions_use_the_jwt_user(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from app.routes import whatsapp as route
+
+        app = FastAPI()
+        app.include_router(route.router)
+        app.dependency_overrides[route.get_current_user_payload] = lambda: {"user_id": "user_1"}
+        c = TestClient(app)
+        body = {"tenant_user_id": "u", "agent_type": AGENT, "contact_id": "x", "text": "hi"}
+        with mock.patch.dict("os.environ", {"DASHBOARD_AGENT_TURN_TOKEN": "tok"}), mock.patch.object(route, "outbound") as out:
+            self.assertEqual(c.post("/api/v1/whatsapp/internal/outbound/approvals", json=body).status_code, 403)
+            out.create_approval.assert_not_called()
+            out.create_approval.return_value = {"status": "pending", "approval_id": "a"}
+            r = c.post("/api/v1/whatsapp/internal/outbound/approvals", json=body, headers={"x-agent-turn-token": "tok"})
+            self.assertEqual(r.json()["status"], "pending")
+            # decision: the approver is the JWT user, whatever the body says
+            out.get_approval.return_value = {"approval_id": "a"}
+            out.decide.return_value = {"status": "sent", "reply": "ok"}
+            r = c.post("/api/v1/whatsapp/outbound/approvals/" + "a" * 32 + "/decision", json={"decision": "approve", "user_id": "user_2"})
+            self.assertEqual(r.status_code, 200)
+            out.decide.assert_called_once_with("user_1", "a" * 32, "approve")
+            self.assertEqual(c.post("/api/v1/whatsapp/outbound/approvals/x/decision", json={"decision": "send_now"}).status_code, 422)
+
+    def test_ya_in_the_chat_reaches_the_card_before_the_agent_does(self):
+        o = make()
+        wa = o.wa
+        wa.chat_decision_hook = mock.Mock(return_value="✅ Pesan ke Samuel sudah terkirim.")
+        wa.tg._try_conversational_approval = mock.Mock()
+        wa._route = wa.tg._route_to_agent = mock.Mock()
+        binding = {"wa_id": WA, "user_id": "user_1", "agent_type": AGENT}
+        wa.run_turn(binding, {"text": "Ya", "type": "text"})
+        wa.send_text.assert_called_once_with(WA, "✅ Pesan ke Samuel sudah terkirim.")
+        wa.tg._try_conversational_approval.assert_not_called()
+        wa.tg._route_to_agent.assert_not_called()
 
     def test_inbound_stop_from_a_contact_is_confirmed_and_still_goes_to_the_crm(self):
         from app.routes import whatsapp as route

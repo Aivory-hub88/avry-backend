@@ -41,6 +41,7 @@ router = APIRouter(prefix="/api/v1/whatsapp", tags=["whatsapp"])
 
 whatsapp_service = WhatsAppService(db_service)
 outbound = WhatsAppOutbound(whatsapp_service)
+whatsapp_service.chat_decision_hook = outbound.try_chat_decision
 
 ADDON_REQUIRED_CODE = "whatsapp_addon_required"
 
@@ -225,7 +226,8 @@ class OutboundRequest(BaseModel):
     contact_id: str = Field(min_length=1, max_length=64)
     text: Optional[str] = Field(default=None, max_length=12000)
     template: Optional[TemplateSend] = None
-    # Who approved this exact send and the pending-approval row it came from.
+    # The approval row this send claims. The approver is read from that row; `approved_by` is accepted for old
+    # callers and ignored: nothing the caller says about who approved is trusted.
     approved_by: Optional[str] = Field(default=None, max_length=128)
     approval_id: Optional[str] = Field(default=None, max_length=128)
 
@@ -240,9 +242,63 @@ def send_outbound(body: OutboundRequest):
         contact_id=body.contact_id,
         text=body.text,
         template=body.template.model_dump() if body.template else None,
-        approved_by=body.approved_by,
         approval_id=body.approval_id,
     )
+
+
+class ApprovalRequest(BaseModel):
+    tenant_user_id: str = Field(min_length=1, max_length=128)
+    agent_type: str = Field(min_length=1, max_length=64)
+    contact_id: str = Field(min_length=1, max_length=64)
+    text: Optional[str] = Field(default=None, max_length=12000)
+    template: Optional[TemplateSend] = None
+
+
+@router.post("/internal/outbound/approvals", dependencies=[Depends(require_agent_turn_token)])
+def request_outbound_approval(body: ApprovalRequest):
+    """The agent proposes a message to one of the tenant's contacts. Creates a pending approval and shows it to the
+    owner (contact name, message, estimate). Nothing is sent. Reply `status` is `pending` or `rejected`; the caller
+    tells the model "waiting for approval", never "sent"."""
+    return outbound.create_approval(
+        tenant_user_id=body.tenant_user_id,
+        agent_type=body.agent_type,
+        contact_id=body.contact_id,
+        text=body.text,
+        template=body.template.model_dump() if body.template else None,
+    )
+
+
+def _public_approval(row: dict) -> dict:
+    return outbound.public_approval(row)
+
+
+@router.get("/outbound/approvals")
+def list_outbound_approvals(user: dict = Depends(get_current_user_payload)):
+    return {"approvals": [_public_approval(r) for r in outbound.list_approvals(user["user_id"])]}
+
+
+class ApprovalDecision(BaseModel):
+    decision: str = Field(pattern="^(approve|reject|edit)$")
+    text: Optional[str] = Field(default=None, max_length=12000)  # only with decision=edit
+
+
+@router.post("/outbound/approvals/{approval_id}/decision")
+def decide_outbound_approval(approval_id: str, body: ApprovalDecision, user: dict = Depends(get_current_user_payload)):
+    """The owner (from the JWT, never the body) approves, rejects or edits. Approve sends right away; the answer
+    carries the true result (`sent`, `rejected` with a code, or `failed`) and `reply`, which is also pushed to
+    their chat. Edit keeps the card pending with the new text; they approve again."""
+    uid = user["user_id"]
+    if body.decision == "edit":
+        try:
+            row = outbound.edit_approval(uid, approval_id, body.text or "")
+        except LookupError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"status": "pending", "approval": _public_approval(row)}
+    if not outbound.get_approval(uid, approval_id):
+        raise HTTPException(status_code=404, detail="Approval not found.")
+    return outbound.decide(uid, approval_id, body.decision)
 
 
 class PauseRequest(BaseModel):
