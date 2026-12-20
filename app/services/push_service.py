@@ -138,7 +138,7 @@ def send_to_devices(
                 result["sent"] += 1
             else:
                 result["failed"] += 1
-                logger.info("push: APNs refused a device: %s", reason)
+                logger.warning("push: APNs refused a device (%s): %s", d.get("environment", "production"), reason)
                 if reason in _DEAD_REASONS:
                     result["dead_tokens"].append(d["token"])
     finally:
