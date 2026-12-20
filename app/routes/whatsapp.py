@@ -164,7 +164,11 @@ def _public_contact(c: dict) -> dict:
         "name": c.get("name"),
         "masked_number": _mask(c.get("wa_id") or ""),
         "opted_out": bool(c.get("opted_out")),
+        # `window_open_until` is a misnomer kept for the dashboard that already reads it: it is the time of the
+        # last inbound message, not an expiry. Prefer `last_inbound_at` / `window_open`.
         "window_open_until": c.get("last_inbound_at"),
+        "last_inbound_at": c.get("last_inbound_at"),
+        "window_open": outbound.window_open(c),
         "created_at": c.get("created_at"),
     }
 
@@ -199,6 +203,24 @@ def delete_contact(contact_id: str, user: dict = Depends(get_current_user_payloa
     if not outbound.delete_contact(user["user_id"], contact_id):
         raise HTTPException(status_code=404, detail="Contact not found")
     return {"success": True}
+
+
+@router.get("/outbound/agents")
+def get_outbound_agents(user: dict = Depends(get_current_user_payload)):
+    """Which of the owner's agents may send to contacts. Missing = off."""
+    return {"agents": outbound.agents_enabled(user["user_id"])}
+
+
+@router.get("/outbound/log")
+def get_outbound_log(limit: int = 50, user: dict = Depends(get_current_user_payload)):
+    """The caller's own send log, newest first. No message text and no number."""
+    return {"entries": outbound.log_entries(user["user_id"], max(1, min(limit, 200)))}
+
+
+@router.get("/outbound/state")
+def get_outbound_state(user: dict = Depends(get_current_user_payload)):
+    """Whether sending is paused for everyone (read-only; the switch itself is internal and staff-only)."""
+    return outbound.pause_state()
 
 
 class OutboundAgentRequest(BaseModel):

@@ -300,6 +300,36 @@ class WhatsAppOutbound:
         self.db.save_json(OUTBOUND_AGENTS, user_id, rec)
         return rec
 
+    def agents_enabled(self, user_id: str) -> dict:
+        rec = self.db.load_json(OUTBOUND_AGENTS, user_id) or {}
+        return {a: bool(v) for a, v in (rec.get("agents") or {}).items()}
+
+    def pause_state(self) -> dict:
+        st = self.db.load_json(STATE, "global") or {}
+        return {"paused": bool(st.get("paused")), "reason": st.get("reason") if st.get("paused") else None, "at": st.get("at")}
+
+    @staticmethod
+    def window_open(contact: dict) -> bool:
+        last = contact.get("last_inbound_at")
+        try:
+            return bool(last) and _now() - datetime.fromisoformat(last) <= timedelta(hours=WINDOW_HOURS)
+        except ValueError:
+            return False
+
+    def log_entries(self, user_id: str, limit: int = 50) -> list:
+        """The tenant's own audit rows, whitelisted field by field (nothing else in a row can leak out)."""
+        rows = [r for r in (self.db.load_all_json(LOG) or []) if r.get("user_id") == user_id]
+        rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+        names = {c["contact_id"]: c.get("name") for c in self.list_contacts(user_id)}
+        out = []
+        for r in rows[:limit]:
+            out.append({
+                "id": r.get("id"), "created_at": r.get("created_at"), "agent_type": r.get("agent_type"),
+                "contact_id": r.get("contact_id"), "contact_name": names.get(r.get("contact_id")),
+                "status": r.get("status"), "code": r.get("code"), "kind": r.get("kind"), "template": r.get("template"),
+            })
+        return out
+
     def paused(self) -> Optional[str]:
         """The reason outbound is paused for everyone, or None."""
         st = self.db.load_json(STATE, "global") or {}
