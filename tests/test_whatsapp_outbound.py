@@ -584,6 +584,60 @@ class InboundTest(Base):
             self.assertIsNone(self.o.on_inbound(wa, "STOP"))
 
 
+class AgentContactsTest(Base):
+    def test_lists_id_name_window_and_never_a_number(self):
+        r = self.o.agent_contacts("user_1", AGENT)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["contacts"], [{"contact_id": self.contact["contact_id"], "name": "Samuel", "window_open": False, "opted_out": False}])
+        self.assertNotIn(WA, json.dumps(r))
+        self.assertNotIn("masked_number", json.dumps(r))
+        self.assertNotIn("wa_id", json.dumps(r))
+
+    def test_window_open_after_an_inbound_message(self):
+        self.open_window()
+        self.assertTrue(self.o.agent_contacts("user_1", AGENT)["contacts"][0]["window_open"])
+
+    def test_only_this_tenants_contacts(self):
+        self.o.add_contact("user_2", "Budi", "+62 811-1111-2222", True)
+        names = [c["name"] for c in self.o.agent_contacts("user_1", AGENT)["contacts"]]
+        self.assertEqual(names, ["Samuel"])
+
+    def test_refused_when_the_agent_is_off_or_unknown(self):
+        self.o.set_agent_enabled("user_1", AGENT, False)
+        self.assertEqual(self.o.agent_contacts("user_1", AGENT)["code"], wo.AGENT_OFF)
+        self.assertEqual(self.o.agent_contacts("user_1", "nope")["code"], wo.AGENT_OFF)
+
+    def test_refused_when_the_addon_is_off(self):
+        self.o.wa.set_addon("user_1", False)
+        r = self.o.agent_contacts("user_1", AGENT)
+        self.assertEqual((r["status"], r["code"]), ("rejected", wo.ADDON_OFF))
+        self.assertNotIn("contacts", r)
+
+    def test_opted_out_is_flagged(self):
+        self.o.on_inbound(WA, "STOP")
+        self.assertTrue(self.o.agent_contacts("user_1", AGENT)["contacts"][0]["opted_out"])
+
+    def test_route_needs_the_shared_token(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from app.routes import whatsapp as route
+
+        app = FastAPI()
+        app.include_router(route.router)
+        c = TestClient(app)
+        url = "/api/v1/whatsapp/internal/contacts?tenant_user_id=u&agent_type=" + AGENT
+        with mock.patch.dict("os.environ", {"DASHBOARD_AGENT_TURN_TOKEN": "tok"}), mock.patch.object(route, "outbound") as out:
+            self.assertEqual(c.get(url).status_code, 403)
+            self.assertEqual(c.get(url, headers={"x-agent-turn-token": "bad"}).status_code, 403)
+            out.agent_contacts.assert_not_called()
+            out.agent_contacts.return_value = {"status": "ok", "contacts": []}
+            r = c.get(url, headers={"x-agent-turn-token": "tok"})
+            self.assertEqual((r.status_code, r.json()["status"]), (200, "ok"))
+            out.agent_contacts.assert_called_once_with("u", AGENT)
+            self.assertEqual(c.get("/api/v1/whatsapp/internal/contacts?tenant_user_id=u", headers={"x-agent-turn-token": "tok"}).status_code, 422)
+
+
 class RouteLayerTest(unittest.TestCase):
     def test_internal_outbound_and_pause_need_the_shared_token(self):
         from fastapi import FastAPI

@@ -10,6 +10,7 @@ Dashboard-facing (JWT auth):
 Dashboard server-to-server (X-Agent-Turn-Token, same secret as /telegram/internal/agent-turn):
     POST   /api/v1/whatsapp/inbound            -> a Kapso message forwarded by the dashboard webhook
     PUT    /api/v1/whatsapp/internal/addon     -> switch the WhatsApp add-on on/off for a tenant
+    GET    /api/v1/whatsapp/internal/contacts?tenant_user_id=&agent_type= -> contacts an agent may message (no numbers)
     POST   /api/v1/whatsapp/internal/outbound  -> send an approved message to one of the tenant's contacts
     PUT    /api/v1/whatsapp/internal/outbound/pause -> pause/resume outbound for every tenant (kill switch)
 
@@ -23,7 +24,7 @@ Dashboard-facing, contacts an agent may message (JWT auth; see docs/whatsapp-out
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.routes.telegram import (
@@ -244,6 +245,13 @@ def send_outbound(body: OutboundRequest):
         template=body.template.model_dump() if body.template else None,
         approval_id=body.approval_id,
     )
+
+
+@router.get("/internal/contacts", dependencies=[Depends(require_agent_turn_token)])
+def internal_contacts(tenant_user_id: str = Query(min_length=1, max_length=128), agent_type: str = Query(min_length=1, max_length=64)):
+    """The contacts an agent may message: contact_id, name, window_open, opted_out. No number, masked or not.
+    `status` is `ok` or `rejected` (add-on off / agent not enabled), like the send endpoints."""
+    return outbound.agent_contacts(tenant_user_id, agent_type)
 
 
 class ApprovalRequest(BaseModel):

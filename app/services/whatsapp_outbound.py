@@ -245,6 +245,29 @@ class WhatsAppOutbound:
     def list_contacts(self, user_id: str) -> list:
         return [c for c in (self.db.load_all_json(CONTACTS) or []) if c.get("user_id") == user_id]
 
+    def agent_contacts(self, tenant_user_id: str, agent_type: str) -> dict:
+        """What an agent may see of the tenant's contacts: id, name, whether the 24h window is open, opted_out.
+        Never the number. Refused (same shape as a send) when the add-on or the agent's outbound switch is off."""
+        ctx = {"user_id": tenant_user_id, "agent_type": agent_type}
+        if not self.wa.addon_active(tenant_user_id):
+            return self._reject(ADDON_OFF, "The WhatsApp add-on is not active for this account.", **ctx)
+        if agent_type not in AGENT_TYPES or not self.agent_enabled(tenant_user_id, agent_type):
+            return self._reject(AGENT_OFF, "Sending to contacts is switched off for this agent.", **ctx)
+        out = []
+        for c in self.list_contacts(tenant_user_id):
+            last = c.get("last_inbound_at")
+            try:
+                window_open = bool(last) and _now() - datetime.fromisoformat(last) <= timedelta(hours=WINDOW_HOURS)
+            except ValueError:
+                window_open = False
+            out.append({
+                "contact_id": c["contact_id"],
+                "name": c.get("name"),
+                "window_open": window_open,
+                "opted_out": bool(c.get("opted_out")) or bool(self.db.load_json(OPTOUTS, c.get("wa_id") or "")),
+            })
+        return {"status": "ok", "contacts": out}
+
     def delete_contact(self, user_id: str, contact_id: str) -> bool:
         c = self.get_contact(contact_id)
         if not c or c.get("user_id") != user_id:
