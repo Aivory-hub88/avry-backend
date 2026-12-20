@@ -275,7 +275,7 @@ class RouteTest(unittest.TestCase):
 
         svc.classify_inbound.return_value = {"status": "not_handled", "binding": None, "reply": None}
         bg2 = mock.Mock()
-        with mock.patch.object(route, "whatsapp_service", svc):
+        with mock.patch.object(route, "whatsapp_service", svc), mock.patch.object(route, "outbound"):
             self.assertEqual(route.inbound(route.InboundMessage(**{"message_id": "m2", "from": WA}), bg2), {"status": "not_handled"})
         bg2.add_task.assert_not_called()
 

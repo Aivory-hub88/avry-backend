@@ -72,8 +72,11 @@ def provider_token(now: Optional[float] = None) -> str:
     return token
 
 
-def build_payload(title: str, body: str, data: Optional[dict] = None, thread_id: Optional[str] = None) -> dict:
+def build_payload(title: str, body: str, data: Optional[dict] = None, thread_id: Optional[str] = None, category: Optional[str] = None) -> dict:
     aps: dict = {"alert": {"title": title, "body": body}, "sound": "default"}
+    if category:
+        # The app registers this category with its buttons (Approve / Deny).
+        aps["category"] = category
     if thread_id:
         aps["thread-id"] = thread_id
     payload: dict = {"aps": aps}
