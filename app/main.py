@@ -94,6 +94,13 @@ except Exception as e:
     agent_actions_router = None
 
 try:
+    from app.routes.sandbox import router as sandbox_router
+    print("[✓] Sandbox routes registered")
+except Exception as e:
+    print(f"[!] Warning: Could not import sandbox routes: {e}")
+    sandbox_router = None
+
+try:
     from app.routes.agent_runs import router as agent_runs_router
     print("[✓] Agent runs routes registered")
 except Exception as e:
@@ -333,6 +340,8 @@ if push_devices_router:
     app.include_router(push_devices_router)
 if transcribe_router:
     app.include_router(transcribe_router)
+if sandbox_router:
+    app.include_router(sandbox_router)
 
 # ===== HEALTH CHECK =====
 @app.get("/health")
