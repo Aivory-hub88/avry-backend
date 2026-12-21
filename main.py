@@ -355,6 +355,13 @@ try:
 except Exception as e:
     print(f"[!] Entitlements routes failed: {e}")
 
+try:
+    from app.routes.sandbox import router as sandbox_router
+    app.include_router(sandbox_router)
+    print("[OK] Sandbox routes registered")
+except Exception as e:
+    print(f"[!] Sandbox routes failed: {e}")
+
 # Impersonation middleware
 try:
     from app.middleware.impersonation_middleware import ImpersonationMiddleware
