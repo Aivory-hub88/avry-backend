@@ -132,8 +132,38 @@ def test_register_upserts_for_the_caller_and_drops_unknown_kinds(client):
         )
     assert r.status_code == 200 and r.json() == {"ok": True, "kinds": ["approvals"]}
     args = cur.execute.call_args[0][1]
-    assert args == ("u1", "ab" * 32, "sandbox", ["approvals"])  # token lower-cased, user from the JWT
+    assert args == ("u1", "ab" * 32, "sandbox", "ios", ["approvals"])  # token lower-cased, user from the JWT; platform defaults to ios
     conn.commit.assert_called_once()
+
+
+def test_register_stores_the_platform_and_rejects_unknown_ones(client):
+    conn, cur = _fake_conn()
+    with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"):
+        ok = client.put("/api/v1/push/devices", json={"token": "cd" * 32, "platform": "macos", "kinds": ["approvals"]})
+        bad = client.put("/api/v1/push/devices", json={"token": "cd" * 32, "platform": "android"})
+    assert ok.status_code == 200
+    assert cur.execute.call_args[0][1] == ("u1", "cd" * 32, "production", "macos", ["approvals"])
+    assert bad.status_code == 422
+
+
+def test_each_platform_is_pushed_to_its_own_app_topic(key, monkeypatch):
+    monkeypatch.delenv("APNS_TOPIC_MACOS", raising=False)
+    seen = []
+
+    def handler(req: httpx.Request):
+        seen.append(req)
+        return httpx.Response(200)
+
+    devs = [
+        {"token": "aa" * 32, "environment": "production", "platform": "ios"},
+        {"token": "bb" * 32, "environment": "production", "platform": "macos"},
+        {"token": "cc" * 32, "environment": "production"},  # rows from before the column was used
+    ]
+    out = svc.send_to_devices(devs, svc.build_payload("t", "b"), _client(handler))
+    assert out["sent"] == 3
+    assert [r.headers["apns-topic"] for r in seen] == ["uk.aivory.app", "uk.aivory.desktop", "uk.aivory.app"]
+    monkeypatch.setenv("APNS_TOPIC_MACOS", "uk.example.mac")
+    assert svc.topic_for("macos") == "uk.example.mac"
 
 
 def test_revoke_is_scoped_to_the_caller(client):
@@ -156,7 +186,7 @@ def test_notify_user_without_apns_config_is_a_quiet_noop(monkeypatch):
 
 def test_notify_user_revokes_dead_tokens(key):
     conn, cur = _fake_conn()
-    cur.fetchall.return_value = [("cc" * 32, "production", None)]
+    cur.fetchall.return_value = [("cc" * 32, "production", None, "ios")]
     dead = {"sent": 0, "failed": 1, "dead_tokens": ["cc" * 32]}
     with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"), \
          patch.object(routes.push_service, "send_to_devices", return_value=dead):
@@ -430,7 +460,7 @@ def test_live_activity_start_payload_matches_the_app():
 
 def test_live_activity_is_sent_only_to_devices_with_a_start_token(key):
     conn, cur = _fake_conn()
-    cur.fetchall.return_value = [("aa" * 32, "production", "11" * 32), ("bb" * 32, "production", None)]
+    cur.fetchall.return_value = [("aa" * 32, "production", "11" * 32, "ios"), ("bb" * 32, "production", None, "macos")]
     ok = {"sent": 2, "failed": 0, "dead_tokens": []}
     la = {"title": "t", "detail": "d", "approval_id": "pa_1", "action_token": "tok"}
     with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"), \
@@ -443,7 +473,7 @@ def test_live_activity_is_sent_only_to_devices_with_a_start_token(key):
 
 def test_live_activity_failure_never_breaks_the_alert(key):
     conn, cur = _fake_conn()
-    cur.fetchall.return_value = [("aa" * 32, "production", "11" * 32)]
+    cur.fetchall.return_value = [("aa" * 32, "production", "11" * 32, "ios")]
     la = {"title": "t", "detail": "d", "approval_id": "pa_1", "action_token": "tok"}
     with patch.object(routes, "_connect", return_value=conn), patch.object(routes, "_ensure_schema"), \
          patch.object(routes.push_service, "send_to_devices", return_value={"sent": 1, "failed": 0, "dead_tokens": []}), \
