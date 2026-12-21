@@ -7,7 +7,8 @@ is False and every send is a no-op that says so):
     APNS_TEAM_ID    Apple Team ID
     APNS_KEY_PATH   path to the .p8 file inside the container, or
     APNS_KEY_P8     the .p8 contents (for hosts that pass secrets as env)
-    APNS_TOPIC      the app's bundle id (default "uk.aivory.app")
+    APNS_TOPIC      the iOS app's bundle id (default "uk.aivory.app")
+    APNS_TOPIC_MACOS the Mac app's bundle id (default "uk.aivory.desktop")
 
 Devices live in product.push_devices (see app/routes/push_devices.py). A device
 registered from a development build has environment='sandbox' and is sent to
@@ -33,6 +34,7 @@ HOSTS = {
     "sandbox": "https://api.sandbox.push.apple.com",
 }
 DEFAULT_TOPIC = "uk.aivory.app"
+DEFAULT_TOPIC_MACOS = "uk.aivory.desktop"
 LIVE_ACTIVITY_TOPIC_SUFFIX = ".push-type.liveactivity"
 # Must match ApprovalAttributes in the iOS app (ios-extension/LiveActivity/ApprovalAttributes.swift).
 LIVE_ACTIVITY_ATTRIBUTES_TYPE = "ApprovalAttributes"
@@ -127,6 +129,13 @@ def send_live_activity_start(client: httpx.Client, la_token: str, environment: s
     return False, reason or f"HTTP {resp.status_code}"
 
 
+def topic_for(platform: Optional[str]) -> str:
+    """The APNs topic is the receiving app's bundle id, and the Mac app has its own."""
+    if platform == "macos":
+        return os.getenv("APNS_TOPIC_MACOS", DEFAULT_TOPIC_MACOS)
+    return os.getenv("APNS_TOPIC", DEFAULT_TOPIC)
+
+
 def send_to_device(
     client: httpx.Client,
     token: str,
@@ -173,7 +182,9 @@ def send_to_devices(
     try:
         for d in devices:
             try:
-                ok, reason = send_to_device(client, d["token"], d.get("environment", "production"), payload)
+                ok, reason = send_to_device(
+                    client, d["token"], d.get("environment", "production"), payload, topic_for(d.get("platform"))
+                )
             except Exception as exc:  # network error: leave the token alone, it may be fine
                 logger.warning("push: send failed for a device: %s", exc)
                 result["failed"] += 1

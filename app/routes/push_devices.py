@@ -95,6 +95,7 @@ def _check_token(token: str) -> str:
 class RegisterDevice(BaseModel):
     token: str
     environment: str = Field(default="production", pattern="^(sandbox|production)$")
+    platform: str = Field(default="ios", pattern="^(ios|macos)$")
     kinds: Optional[List[str]] = None
 
 
@@ -112,18 +113,19 @@ def register_device(body: RegisterDevice, user: dict = Depends(get_current_user_
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO product.push_devices (user_id, token, environment, kinds, kinds_v)
-                VALUES (%s, %s, %s, %s, 2)
+                INSERT INTO product.push_devices (user_id, token, environment, platform, kinds, kinds_v)
+                VALUES (%s, %s, %s, %s, %s, 2)
                 ON CONFLICT (token) DO UPDATE
                    SET user_id = EXCLUDED.user_id,
                        environment = EXCLUDED.environment,
+                       platform = EXCLUDED.platform,
                        kinds = EXCLUDED.kinds,
                        kinds_v = 2,
                        status = 'active',
                        revoked_at = NULL,
                        last_seen_at = now()
                 """,
-                (user["user_id"], token, body.environment, kinds),
+                (user["user_id"], token, body.environment, body.platform, kinds),
             )
         conn.commit()
     finally:
@@ -252,11 +254,11 @@ def notify_user(user_id: str, kind: str, title: str, body: str, url: Optional[st
         _ensure_schema(conn)
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT token, environment, la_start_token FROM product.push_devices"
+                "SELECT token, environment, la_start_token, platform FROM product.push_devices"
                 " WHERE user_id = %s AND status = 'active' AND %s = ANY(kinds)",
                 (user_id, kind),
             )
-            devices = [{"token": t, "environment": e, "la": la} for t, e, la in cur.fetchall()]
+            devices = [{"token": t, "environment": e, "la": la, "platform": p} for t, e, la, p in cur.fetchall()]
         extra = {**({"url": url} if url else {}), **(data or {})}
         payload = push_service.build_payload(title, body, extra or None, thread_id=thread_id or kind, category=category)
         result = push_service.send_to_devices(devices, payload)
