@@ -334,6 +334,9 @@ async def suspend_admin(user_id: str, authorization: Optional[str] = Header(None
     if result == "UPDATE 0":
         raise HTTPException(status_code=404, detail="User not found")
 
+    # Login and refresh refuse a suspended account; this ends open sessions now.
+    await demo_data_cleanup.invalidate_sessions(user_id)
+
     return {"success": True, "message": "Account suspended"}
 
 
