@@ -127,6 +127,17 @@ class PasskeyServiceTest(unittest.TestCase):
             _run(ps.verify_registration(USER, opts["challenge_token"], cred, "x"))
         self.assertEqual(self.pg.rows, {})
 
+    def test_a_passkey_from_the_main_site_works_on_the_partner_site_only(self):
+        self._register()
+        opts = ps.login_options()
+        partner = self.auth.assert_(opts["options"], origin="https://partner.aivory.uk")
+        self.assertEqual(_run(ps.verify_login(opts["challenge_token"], partner))["user_id"], "user_1")
+        # Being a subdomain is not enough: each origin is listed by name.
+        opts = ps.login_options()
+        other = self.auth.assert_(opts["options"], origin="https://other.aivory.uk")
+        with self.assertRaises(ps.PasskeyError):
+            _run(ps.verify_login(opts["challenge_token"], other))
+
     def test_replayed_assertion_is_rejected(self):
         self._register()
         opts = ps.login_options()
