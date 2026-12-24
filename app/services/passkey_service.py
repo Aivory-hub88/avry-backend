@@ -49,7 +49,10 @@ def rp_name() -> str:
 
 
 def origins() -> list:
-    raw = os.getenv("PASSKEY_ORIGINS", "https://aivory.uk,https://www.aivory.uk")
+    raw = os.getenv(
+        "PASSKEY_ORIGINS",
+        "https://aivory.uk,https://www.aivory.uk,https://partner.aivory.uk",
+    )
     return [o.strip() for o in raw.split(",") if o.strip()]
 
 
