@@ -70,6 +70,12 @@ REFRESH_TOKEN_EXPIRE_DAYS = _refresh_ttl_days()
 logger = logging.getLogger(__name__)
 
 
+def _refuse_suspended(user: dict) -> None:
+    """A suspended account (is_active = false) gets no session and no new token."""
+    if user.get("is_active") is False:
+        raise ValueError("This account is suspended. Contact the Aivory team.")
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -355,6 +361,8 @@ class AuthService:
         Shared by password login and passkey login, so a passkey can never
         skip the Policy A gate.
         """
+        _refuse_suspended(user)
+
         # ── Policy A gate: block login while the account is inside its 32h
         # no-purchase window (see app/services/account_cleanup.py). Only
         # meaningful when Postgres is up — the JSON fallback store has no
@@ -442,6 +450,7 @@ class AuthService:
 
         if not user:
             raise ValueError("User not found")
+        _refuse_suspended(user)
 
         # The refresh JWT carries its own `exp`, fixed at issue time, so a
         # sliding session row alone would still die at login + window. Re-issue
@@ -482,7 +491,7 @@ class AuthService:
         else:
             user = self.db.load_json("users", user_id)
 
-        if not user:
+        if not user or user.get("is_active") is False:
             return None
 
         return self._build_user_response(user)
