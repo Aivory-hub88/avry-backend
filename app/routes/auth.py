@@ -8,10 +8,10 @@ from typing import Optional
 
 from app.models.user import (
     UserCreate, UserLogin, UserResponse, 
-    TokenPair, TokenRefreshRequest, AuthResponse
+    EmailCode, TokenPair, TokenRefreshRequest, AuthResponse
 )
 from app.services.auth_service import AuthService, PaymentRequiredError
-from app.services import turnstile, welcome_email
+from app.services import email_verification_service, turnstile, welcome_email
 from app.database.db_service import DatabaseService
 from app.utils.cache import cache_user, get_cached_user
 
@@ -274,6 +274,41 @@ async def get_current_user(authorization: Optional[str] = Header(None)):
     except Exception as e:
         logger.error(f"Get current user error: {e}")
         raise HTTPException(status_code=500, detail="Failed to get user info")
+
+
+async def _signed_in_user_id(authorization: Optional[str]) -> str:
+    token = get_token_from_header(authorization)
+    user = await auth_service.get_current_user(token) if token else None
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    return user.user_id
+
+
+@router.post("/email/code")
+async def send_email_code(authorization: Optional[str] = Header(None)):
+    """Mail a confirmation code to the signed-in account's own address."""
+    user_id = await _signed_in_user_id(authorization)
+    try:
+        await email_verification_service.send_code(user_id)
+    except email_verification_service.VerificationError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    return {"success": True}
+
+
+@router.post("/email/verify")
+async def verify_email(body: EmailCode, authorization: Optional[str] = Header(None)):
+    """
+    Confirm the signed-in account's address with the mailed code.
+
+    Returns a new access token: one issued before the confirmation keeps
+    reporting `email_verified: false`.
+    """
+    user_id = await _signed_in_user_id(authorization)
+    try:
+        user = await email_verification_service.verify(user_id, body.code)
+    except email_verification_service.VerificationError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    return {"success": True, "access_token": auth_service.create_access_token(user)}
 
 
 @router.post("/migrate-ids")

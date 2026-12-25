@@ -45,6 +45,8 @@ class UserResponse(BaseModel):
     account_type: str
     company_name: Optional[str] = None
     created_at: datetime
+    # The account confirmed its email address before this token was issued.
+    email_verified: bool = False
     # Module allowlist for restricted (demo) accounts; None for everyone else.
     allowed_modules: Optional[List[str]] = None
     # Subscription and completion flags
@@ -71,6 +73,11 @@ class TokenPair(BaseModel):
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
+
+
+class EmailCode(BaseModel):
+    """The code mailed by POST /auth/email/code"""
+    code: str
 
 
 class TokenRefreshRequest(BaseModel):

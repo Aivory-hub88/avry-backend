@@ -180,6 +180,21 @@ def aivory(email, date):
     return "Welcome to Aivory", _shell(137, 20, "AIVORY", "Welcome", "Account", body), text
 
 
+def code(email, digits, minutes):
+    """The code that confirms an address. Returns (subject, html, text)."""
+    shown = f"{digits[:3]} {digits[3:]}"
+    ignore = "If you did not ask for this code, ignore this email. Do not give the code to anyone."
+    body = (
+        _headline("Your code")
+        + _lead("Enter it where you are signing in to confirm that this email address is yours.")
+        + _block("Confirmation code", shown, 40, f"Valid for {minutes} minutes")
+        + f'<div style="font-family:{SANS};font-size:13px;line-height:19px;color:{GREY};margin-top:22px">For {_address(email)}<br>{ignore}</div>'
+        + _ruler()
+        + _footer("From", 'Aivory AI<br><a href="https://aivory.uk" style="color:#77756e">aivory.uk</a>'))
+    text = "\n".join([f"Your Aivory code: {digits}", "", f"It confirms {email} and is valid for {minutes} minutes.", "", ignore])
+    return f"{digits} is your Aivory code", _shell(137, 20, "AIVORY", "Confirm", "Email", body), text
+
+
 def mail(address, date, until):
     """For a new Aivory Mail mailbox. Never carries a password. Returns (subject, html, text)."""
     steps = [
@@ -236,6 +251,10 @@ async def send_account_welcome(email: str) -> None:
         await _send(email, "Aivory <noreply@aivory.uk>", "welcome-aivory.png", aivory(email, _day()))
     except Exception as e:
         logger.warning("Account welcome to %s failed: %s", email, e)
+
+
+async def send_code(email: str, digits: str, minutes: int) -> bool:
+    return await _send(email, "Aivory <noreply@aivory.uk>", "welcome-aivory.png", code(email, digits, minutes))
 
 
 async def send_mailbox_welcome(email: str, address: str, paid_until: Optional[str]) -> None:
