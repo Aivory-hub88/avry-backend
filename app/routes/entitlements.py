@@ -15,7 +15,7 @@ insert happens in the same transaction as the effect, so a crash rolls back both
 Product -> effect, following the pricing page and credit_service.TIER_ALLOWANCES:
 
     operational   -> tier 'operational' (1,500 credits/mo), 31 days
-    business      -> tier 'business'    (6,500 credits/mo), 31 days
+    business      -> tier 'business'    (7,500 credits/mo), 31 days
     operational_annual / business_annual -> the same tier for 365 days
     enterprise    -> tier 'enterprise'  (90,000 credits/mo)
     ai_snapshot   -> feature 'snapshot'

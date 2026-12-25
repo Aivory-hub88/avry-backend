@@ -61,7 +61,7 @@ class CreditLedger(unittest.TestCase):
 
     def test_new_account_gets_tier_allowance_and_no_extra(self):
         st = self.cs.get_status("biz")
-        self.assertEqual((st["monthly_balance"], st["extra_balance"], st["balance"]), (6500, 0, 6500))
+        self.assertEqual((st["monthly_balance"], st["extra_balance"], st["balance"]), (7500, 0, 7500))
         self.assertEqual(self.cs.get_status("ops")["allowance"], 1500)
 
     def test_spend_draws_monthly_first_then_extra(self):
@@ -85,10 +85,10 @@ class CreditLedger(unittest.TestCase):
 
     def test_new_month_refills_monthly_and_keeps_bought_credits(self):
         self.cs.grant("biz", 1700, reason="purchase")
-        self.cs.consume("biz", 7000, "agent_message")  # all monthly + 500 extra
+        self.cs.consume("biz", 8000, "agent_message")  # all monthly + 500 extra
         self._sql("UPDATE billing.user_credits SET period_start = period_start - interval '1 month'")
         st = self.cs.get_status("biz")
-        self.assertEqual((st["monthly_balance"], st["extra_balance"]), (6500, 1200))
+        self.assertEqual((st["monthly_balance"], st["extra_balance"]), (7500, 1200))
 
     def test_legacy_row_is_converted_once(self):
         self.cs.get_status("biz")  # creates billing tables
@@ -99,9 +99,9 @@ class CreditLedger(unittest.TestCase):
             "       ('ops', 40, 80, date_trunc('month', now())::date, 1)"
         )
         st = self.cs.get_status("old")
-        self.assertEqual((st["monthly_balance"], st["extra_balance"]), (6500, 350))
+        self.assertEqual((st["monthly_balance"], st["extra_balance"]), (7500, 350))
         st = self.cs.get_status("old")  # idempotent
-        self.assertEqual((st["monthly_balance"], st["extra_balance"]), (6500, 350))
+        self.assertEqual((st["monthly_balance"], st["extra_balance"]), (7500, 350))
         # Half the old operational allowance left -> half the new one.
         st = self.cs.get_status("ops")
         self.assertEqual((st["monthly_balance"], st["extra_balance"]), (750, 0))
