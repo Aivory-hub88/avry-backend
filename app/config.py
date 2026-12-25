@@ -111,6 +111,10 @@ class Settings(BaseSettings):
     # one never touches the other.
     mcp_server_auth_encryption_key: Optional[str] = None
 
+    # Aivory Suite Rust MCP integration (internal Docker network URL & shared key)
+    aivory_suite_url: str = "http://aivory-suite:8096"
+    aivory_suite_agent_key: Optional[str] = None
+
     def validate_paid_tier_config(self) -> None:
         """
         Validate that required configuration for paid tiers is present.
