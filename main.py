@@ -362,6 +362,13 @@ try:
 except Exception as e:
     print(f"[!] Sandbox routes failed: {e}")
 
+try:
+    from app.routes.console_conversations import router as console_conversations_router
+    app.include_router(console_conversations_router)
+    print("[OK] Console conversations routes registered")
+except Exception as e:
+    print(f"[!] Console conversations routes failed: {e}")
+
 # Impersonation middleware
 try:
     from app.middleware.impersonation_middleware import ImpersonationMiddleware
