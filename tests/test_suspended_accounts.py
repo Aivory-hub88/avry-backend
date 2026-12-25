@@ -30,7 +30,7 @@ class _DB:
 def svc(monkeypatch):
     monkeypatch.setattr(auth_mod, "_PG_AVAILABLE", False)
     s = AuthService(_DB())
-    monkeypatch.setattr(s, "_build_user_response", lambda user: {
+    monkeypatch.setattr(s, "_build_user_response", lambda user, **_: {
         "user_id": user["user_id"], "email": user["email"], "account_type": "free",
         "created_at": datetime.now(timezone.utc), "updated_at": datetime.now(timezone.utc),
     })

@@ -339,6 +339,22 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
 CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user ON password_reset_tokens (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires ON password_reset_tokens (expires_at);
 
+-- Email confirmation (app/services/email_verification_service.py).
+-- NULL = the account has not shown that it can read this inbox.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS email_verification_codes (
+    id            BIGSERIAL PRIMARY KEY,
+    user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash     CHAR(64) NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    expires_at    TIMESTAMPTZ NOT NULL,
+    used_at       TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_verification_codes_user ON email_verification_codes (user_id, created_at DESC);
+
 -- Passkeys (WebAuthn). One user can hold several; credential_id is the
 -- authenticator's own id (base64url), public_key the COSE key (base64url).
 CREATE TABLE IF NOT EXISTS passkey_credentials (
@@ -415,7 +431,7 @@ async def get_user_by_email(email: str) -> Optional[dict]:
     pool = await get_pool()
     row = await pool.fetchrow(
         "SELECT id, email, password_hash, account_type, company_name, full_name, username, "
-        "is_active, impersonation_permission, allowed_modules, created_at, updated_at "
+        "is_active, impersonation_permission, allowed_modules, email_verified_at, created_at, updated_at "
         "FROM users WHERE email = $1",
         email,
     )
@@ -426,7 +442,7 @@ async def get_user_by_id(user_id: str) -> Optional[dict]:
     pool = await get_pool()
     row = await pool.fetchrow(
         "SELECT id, email, password_hash, account_type, company_name, full_name, username, "
-        "is_active, impersonation_permission, allowed_modules, created_at, updated_at "
+        "is_active, impersonation_permission, allowed_modules, email_verified_at, created_at, updated_at "
         "FROM users WHERE id = $1",
         user_id,
     )
