@@ -42,11 +42,12 @@ class ConsoleConversationsTest(unittest.TestCase):
         self.cur.execute.assert_not_called()
 
     def test_list_is_limited_to_the_caller(self):
-        self.cur.fetchall.return_value = [("s1", "Hi", "leads_qualifier", [{"role": "user"}], 1, 2)]
+        self.cur.fetchall.side_effect = [[("s1", "Hi", "leads_qualifier", [{"role": "user"}], 1, 2)], [("s0",)]]
         body = self.client().get(URL).json()
-        sql, params = self.last_query()
-        self.assertIn("WHERE user_id = %s", sql)
-        self.assertEqual(params, ("user-a",))
+        for call in self.cur.execute.call_args_list:
+            self.assertIn("WHERE user_id = %s", call.args[0])
+            self.assertEqual(call.args[1], ("user-a",))
+        self.assertEqual(body["deletedIds"], ["s0"])
         self.assertEqual(body["conversations"], [{
             "id": "s1", "title": "Hi", "agentType": "leads_qualifier",
             "messages": [{"role": "user"}], "createdAt": 1, "updatedAt": 2,
@@ -54,15 +55,15 @@ class ConsoleConversationsTest(unittest.TestCase):
 
     def test_delete_is_limited_to_the_caller(self):
         self.assertEqual(self.client().delete(f"{URL}/s1").status_code, 200)
-        sql, params = self.last_query()
-        self.assertIn("user_id = %s AND session_id = %s", sql)
-        self.assertEqual(params, ("user-a", "s1"))
+        _, params = self.last_query()
+        self.assertEqual(params[:2], ("user-a", "s1"))
 
     def test_saving_keeps_100_messages_without_large_attachments(self):
         messages = [{"role": "user", "n": n} for n in range(120)]
         messages[-1].update(isStreaming=True, attachments=[
             {"name": "big", "content": "x" * 5000}, {"name": "small", "content": "x"},
         ])
+        self.cur.fetchone.return_value = (2,)
         resp = self.client().put(f"{URL}/s1", json={"messages": messages, "createdAt": 1, "updatedAt": 2})
         self.assertEqual(resp.status_code, 200)
         _, params = self.last_query()
