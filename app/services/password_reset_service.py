@@ -282,6 +282,12 @@ async def consume(token: str, new_password: str) -> Tuple[bool, str]:
                 await conn.execute(
                     "DELETE FROM sessions WHERE user_id = $1", user_id
                 )
+                # An account that never confirmed its email starts clean.
+                await conn.execute(
+                    "DELETE FROM passkey_credentials WHERE user_id = $1 AND EXISTS "
+                    "(SELECT 1 FROM users WHERE id = $1 AND email_verified_at IS NULL)",
+                    user_id,
+                )
     except ResetAborted as e:
         return False, str(e)
 

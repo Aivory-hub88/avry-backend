@@ -217,7 +217,15 @@ class AuthService:
                     info["credits_max"] = int(credits["allowance"])
         return info
 
-    def _build_user_response(self, user: dict) -> UserResponse:
+    @staticmethod
+    def _email_verified(user: dict, issued_at: Optional[int]) -> bool:
+        """Only for tokens issued after the confirmation."""
+        verified = user.get("email_verified_at")
+        if not verified:
+            return False
+        return issued_at is None or issued_at >= int(verified.timestamp())
+
+    def _build_user_response(self, user: dict, issued_at: Optional[int] = None) -> UserResponse:
         user_id      = user.get("user_id") or user.get("id")
         account_type = user.get("account_type", "free")
         tier_info    = self._compute_tier(user_id, account_type)
@@ -232,6 +240,7 @@ class AuthService:
             account_type=account_type,
             company_name=user.get("company_name"),
             created_at=created or _now(),
+            email_verified=self._email_verified(user, issued_at),
             allowed_modules=user.get("allowed_modules"),
             **tier_info,
         )
@@ -494,7 +503,8 @@ class AuthService:
         if not user or user.get("is_active") is False:
             return None
 
-        return self._build_user_response(user)
+        # A token without `iat` cannot be placed before or after the confirmation.
+        return self._build_user_response(user, issued_at=int(payload.get("iat") or 0))
 
     async def get_user_from_refresh_token(self, refresh_token: str) -> Optional[dict]:
         payload = self.verify_refresh_token(refresh_token)
