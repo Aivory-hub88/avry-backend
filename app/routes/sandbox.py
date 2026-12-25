@@ -6,6 +6,7 @@ Dashboard/iOS clients never talk to avry-sandbox directly (port 8097 is internal
 
 import os
 import re
+from pathlib import Path
 from typing import Any, Dict
 
 import httpx
@@ -17,7 +18,16 @@ from app.routes.agent_actions import get_current_user_payload
 router = APIRouter(prefix="/api/v1/sandbox", tags=["sandbox"])
 
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _TIMEOUT = httpx.Timeout(30.0)
+
+
+def _agent_files_dir() -> Path:
+    """Files the VPS bridge publishes for agent replies, mounted read-only.
+
+    ``<id>.png`` are page previews; ``files/<user_id>/<id>.pdf`` belong to that user.
+    """
+    return Path(os.getenv("AGENT_FILES_DIR", "/app/obscura-thumbs"))
 
 
 def _sandbox_url() -> str:
@@ -105,11 +115,32 @@ async def _proxy_binary(kind_path: str, item_id: str) -> Response:
 
 @router.get("/artifacts/{artifact_id}")
 async def get_artifact(artifact_id: str, user: dict = Depends(get_current_user_payload)):
-    _ = user
+    _validate_id(artifact_id)
+    # Only the caller's own folder is searched, so another user's id is just "not found".
+    user_id = str(user["user_id"])
+    if _SAFE_SEGMENT_RE.fullmatch(user_id):
+        own_file = _agent_files_dir() / "files" / user_id / f"{artifact_id.lower()}.pdf"
+        if own_file.is_file():
+            return Response(
+                content=own_file.read_bytes(),
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f'attachment; filename="aivory-{artifact_id[:8].lower()}.pdf"',
+                    "Cache-Control": "private, no-store",
+                },
+            )
     return await _proxy_binary("artifacts", artifact_id)
 
 
 @router.get("/thumbnails/{thumbnail_id}")
 async def get_thumbnail(thumbnail_id: str, user: dict = Depends(get_current_user_payload)):
     _ = user
+    _validate_id(thumbnail_id)
+    local_thumb = _agent_files_dir() / f"{thumbnail_id}.png"
+    if local_thumb.is_file():
+        return Response(
+            content=local_thumb.read_bytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
     return await _proxy_binary("thumbnails", thumbnail_id)
