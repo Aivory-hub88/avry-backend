@@ -6,12 +6,18 @@ Dashboard-facing (JWT auth):
     GET    /api/v1/console/conversations               -> list up to 50 conversations for user
     PUT    /api/v1/console/conversations/{session_id}  -> upsert one conversation thread
     DELETE /api/v1/console/conversations/{session_id}  -> delete one conversation thread
+
+``updatedAt`` is also the version of a thread. A client sends the version its copy is
+based on (``baseUpdatedAt``); if the thread changed since, nothing is written and the
+current thread is returned so the client can merge. A deleted thread keeps an empty
+row, so a device that still holds a copy cannot bring it back.
 """
 
 import json
 import logging
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -34,6 +40,7 @@ CREATE TABLE IF NOT EXISTS product.console_conversations (
     updated_at  BIGINT NOT NULL,
     PRIMARY KEY (user_id, session_id)
 );
+ALTER TABLE product.console_conversations ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
 CREATE INDEX IF NOT EXISTS console_conversations_user_updated_idx
     ON product.console_conversations (user_id, updated_at DESC);
 """
@@ -72,6 +79,19 @@ class UpsertConversationRequest(BaseModel):
     messages: List[Dict[str, Any]] = Field(default_factory=list)
     createdAt: int = Field(..., ge=0)
     updatedAt: int = Field(..., ge=0)
+    # Version this copy is based on; 0 = never synced. Older clients omit it.
+    baseUpdatedAt: Optional[int] = Field(default=None, ge=0)
+
+
+def _to_conversation(row) -> Dict[str, Any]:
+    return {
+        "id": row[0],
+        "title": row[1],
+        "agentType": row[2],
+        "messages": row[3] if isinstance(row[3], list) else [],
+        "createdAt": int(row[4]),
+        "updatedAt": int(row[5]),
+    }
 
 
 @router.get("/conversations")
@@ -84,26 +104,27 @@ def list_conversations(user: dict = Depends(get_current_user_payload)):
                 """
                 SELECT session_id, title, agent_type, messages, created_at, updated_at
                 FROM product.console_conversations
-                WHERE user_id = %s
+                WHERE user_id = %s AND deleted_at IS NULL
                 ORDER BY updated_at DESC
                 LIMIT 50
                 """,
                 (user_id,),
             )
             rows = cur.fetchall()
+            cur.execute(
+                """
+                SELECT session_id FROM product.console_conversations
+                WHERE user_id = %s AND deleted_at IS NOT NULL
+                ORDER BY deleted_at DESC
+                LIMIT 500
+                """,
+                (user_id,),
+            )
+            deleted = cur.fetchall()
         conn.commit()
     return {
-        "conversations": [
-            {
-                "id": r[0],
-                "title": r[1],
-                "agentType": r[2],
-                "messages": r[3] if isinstance(r[3], list) else [],
-                "createdAt": int(r[4]),
-                "updatedAt": int(r[5]),
-            }
-            for r in rows
-        ]
+        "conversations": [_to_conversation(r) for r in rows],
+        "deletedIds": [r[0] for r in deleted],
     }
 
 
@@ -141,7 +162,13 @@ def upsert_conversation(
                     title = EXCLUDED.title,
                     agent_type = EXCLUDED.agent_type,
                     messages = EXCLUDED.messages,
-                    updated_at = GREATEST(product.console_conversations.updated_at, EXCLUDED.updated_at)
+                    updated_at = GREATEST(product.console_conversations.updated_at + 1, EXCLUDED.updated_at)
+                WHERE product.console_conversations.deleted_at IS NULL
+                  AND CASE WHEN %s::bigint IS NULL
+                           THEN EXCLUDED.updated_at >= product.console_conversations.updated_at
+                           ELSE product.console_conversations.updated_at = %s::bigint
+                      END
+                RETURNING updated_at
                 """,
                 (
                     user_id,
@@ -151,10 +178,29 @@ def upsert_conversation(
                     json.dumps(cleaned_msgs),
                     body.createdAt,
                     body.updatedAt,
+                    body.baseUpdatedAt,
+                    body.baseUpdatedAt,
                 ),
             )
+            saved = cur.fetchone()
+            current = None
+            if not saved:
+                cur.execute(
+                    """
+                    SELECT session_id, title, agent_type, messages, created_at, updated_at, deleted_at
+                    FROM product.console_conversations
+                    WHERE user_id = %s AND session_id = %s
+                    """,
+                    (user_id, sid),
+                )
+                current = cur.fetchone()
         conn.commit()
-    return {"ok": True, "id": sid}
+    if saved:
+        return {"ok": True, "id": sid, "updatedAt": int(saved[0])}
+    # 200 on purpose: older clients ignore the answer, and nothing went wrong.
+    if current is None or current[6] is not None:
+        return {"ok": False, "id": sid, "reason": "deleted"}
+    return {"ok": False, "id": sid, "reason": "conflict", "conversation": _to_conversation(current)}
 
 
 @router.delete("/conversations/{session_id}")
@@ -164,12 +210,19 @@ def delete_conversation(
 ):
     sid = _validate_session_id(session_id)
     user_id = user["user_id"]
+    now = int(time.time() * 1000)
     with _connect() as conn:
         with conn.cursor() as cur:
             _ensure_schema(cur)
             cur.execute(
-                "DELETE FROM product.console_conversations WHERE user_id = %s AND session_id = %s",
-                (user_id, sid),
+                """
+                INSERT INTO product.console_conversations
+                    (user_id, session_id, title, messages, created_at, updated_at, deleted_at)
+                VALUES (%s, %s, '', '[]'::jsonb, %s, %s, %s)
+                ON CONFLICT (user_id, session_id) DO UPDATE SET
+                    title = '', agent_type = NULL, messages = '[]'::jsonb, deleted_at = EXCLUDED.deleted_at
+                """,
+                (user_id, sid, now, now, now),
             )
         conn.commit()
     return {"ok": True, "id": sid}
