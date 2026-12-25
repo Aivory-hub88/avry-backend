@@ -101,6 +101,13 @@ except Exception as e:
     sandbox_router = None
 
 try:
+    from app.routes.console_conversations import router as console_conversations_router
+    print("[✓] Console conversations routes registered")
+except Exception as e:
+    print(f"[!] Warning: Could not import console conversations routes: {e}")
+    console_conversations_router = None
+
+try:
     from app.routes.agent_runs import router as agent_runs_router
     print("[✓] Agent runs routes registered")
 except Exception as e:
@@ -342,6 +349,8 @@ if transcribe_router:
     app.include_router(transcribe_router)
 if sandbox_router:
     app.include_router(sandbox_router)
+if console_conversations_router:
+    app.include_router(console_conversations_router)
 
 # ===== HEALTH CHECK =====
 @app.get("/health")
