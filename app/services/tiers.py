@@ -15,7 +15,7 @@ prices the Midtrans transaction from, the id granted in
 `routes/entitlements.py`, and the value stored in `identity.user_tiers.tier`.
 
     operational  — $15/mo
-    business     — $50/mo
+    business     — $75/mo
     enterprise   — sales-assisted, no self-serve price
 
 Pre-rebrand ids are accepted on read (see `ALIASES`) so rows written by the
@@ -57,7 +57,7 @@ DISPLAY_NAMES: Dict[str, str] = {
 #: self-serve. Mirrors `FIXED_PRICES_USD` in avry-payments' pricing.py.
 MONTHLY_PRICE_USD: Dict[str, int] = {
     "operational": 15,
-    "business": 50,
+    "business": 75,
 }
 
 #: Monthly Intelligence Credit allowance per tier.
@@ -65,17 +65,17 @@ MONTHLY_PRICE_USD: Dict[str, int] = {
 #: A credit is a unit of LLM spend, not a message: the bridge charges each
 #: agent turn by what OpenRouter actually billed for it (see
 #: `CREDIT_COST_USD`). A tier that spends its whole allowance keeps at least a
-#: 65% margin (Operational ~73%, Business ~65%). Enterprise is per contract;
+#: 65% margin (Operational ~73%, Business ~73%). Enterprise is per contract;
 #: this is only the default when no contract figure is stored.
 TIER_ALLOWANCES: Dict[str, int] = {
     "operational": 1500,
-    "business": 6500,
+    "business": 7500,
     "enterprise": 90000,
 }
 
 #: LLM spend one credit covers, in USD (OpenRouter's billed cost plus its
 #: 5.5% top-up fee). Every price that sells credits must keep at least a 65%
-#: margin over this: Business is $50 / 6,500 = $0.0077 a credit, the cheapest
+#: margin over this: Business is $75 / 7,500 = $0.0100 a credit, the cheapest
 #: top-up pack $1,000 / 76,000 = $0.0132. Raising it gives customers more
 #: tokens per credit and lowers every one of those margins.
 CREDIT_COST_USD = 0.00269

@@ -84,8 +84,8 @@ class CreditAllowance(unittest.TestCase):
     def test_allowances_per_tier(self):
         self.assertEqual(self._allowance("operational"), 1500)
         self.assertEqual(self._allowance("foundation"), 1500)
-        self.assertEqual(self._allowance("business"), 6500)
-        self.assertEqual(self._allowance("pro"), 6500)
+        self.assertEqual(self._allowance("business"), 7500)
+        self.assertEqual(self._allowance("pro"), 7500)
         self.assertEqual(self._allowance("enterprise"), 90000)
 
     def test_accounts_with_no_plan_get_no_monthly_credits(self):
@@ -99,7 +99,7 @@ class CreditAllowance(unittest.TestCase):
             self.assertEqual(self._allowance("free", account_type), 1500)
 
     def test_a_live_plan_wins_over_the_account_type(self):
-        self.assertEqual(self._allowance("business", "demo"), 6500)
+        self.assertEqual(self._allowance("business", "demo"), 7500)
 
 
 class Display(unittest.TestCase):
