@@ -26,6 +26,8 @@ Product -> effect, following the pricing page and credit_service.TIER_ALLOWANCES
     mail_annual   -> Aivory Mail plan: 15 mailboxes for 365 days
     mail_extra_1 / _5 / _10 -> +1 / +5 / +10 mailboxes on top
     mail_assistant -> Mail Assistant for 30 days (one subscription per team)
+    suite_5 / suite_10 / suite_15 -> Aivory Suite for a team of 5 / 10 / 15
+    people, 31 days (recorded here and synced to the Suite server, like Mail)
     (Mail products are recorded here, then synced to avry-mail's account API
     before the grant commits; if Mail can't be reached the grant fails so
     payments retries.)
@@ -41,7 +43,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.routes.deps import current_payload
-from app.services import access, credit_service, feature_uses, mail_sync
+from app.services import access, credit_service, feature_uses, mail_sync, suite_sync
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +112,11 @@ MAIL_EXTRA_MAILBOXES = {"mail_extra_1": 1, "mail_extra_5": 5, "mail_extra_10": 1
 MAIL_STORAGE_PACKS = {"mail_storage_50": 50}
 GIB = 1024 ** 3
 
+# Aivory Suite, a monthly plan per team: product -> (people, price in USD). Ids
+# and prices live in avry-payments' pricing.py; keep in step. The price is only
+# used to convert the days that are left when a team changes size.
+SUITE_PRODUCTS = {"suite_5": (5, 10), "suite_10": (10, 19), "suite_15": (15, 29)}
+
 SUBSCRIPTION_DAYS = 31
 ANNUAL_SUBSCRIPTION_DAYS = 365
 ANNUAL_PRODUCTS = frozenset({"operational_annual", "business_annual"})
@@ -146,6 +153,29 @@ CREATE TABLE IF NOT EXISTS billing.mail_entitlements (
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE billing.mail_entitlements ADD COLUMN IF NOT EXISTS extra_storage_gb INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS billing.suite_entitlements (
+    user_id     TEXT PRIMARY KEY,
+    seats       INTEGER NOT NULL,
+    price_usd   NUMERIC(12,2) NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+# Renewing adds a month to what is left. Changing size keeps the value of what is
+# left: 20 days of the $10 plan are worth 20 * 10 / 29 days of the $29 one.
+_SUITE_UPSERT = """
+    INSERT INTO billing.suite_entitlements (user_id, seats, price_usd, expires_at, updated_at)
+    VALUES (%s, %s, %s, now() + make_interval(days => %s), now())
+    ON CONFLICT (user_id) DO UPDATE
+       SET expires_at = now()
+               + GREATEST(billing.suite_entitlements.expires_at - now(), interval '0')
+                 * (billing.suite_entitlements.price_usd / EXCLUDED.price_usd)::float8
+               + make_interval(days => %s),
+           seats = EXCLUDED.seats,
+           price_usd = EXCLUDED.price_usd,
+           updated_at = now()
+    RETURNING seats, expires_at
 """
 
 # One statement per Mail product. Each returns the user's resulting state so the
@@ -290,6 +320,24 @@ def _grant_mail(cur, user_id: str, product: str) -> dict:
     }
 
 
+def _grant_suite(cur, user_id: str, product: str) -> dict:
+    """
+    Record a Suite purchase and push the plan to the Suite server.
+
+    Like Mail: the PUT happens before the commit and carries absolute values, so
+    a failure rolls back the order's claim and payments' retry starts clean.
+    """
+    seats, price = SUITE_PRODUCTS[product]
+    cur.execute(_SUITE_UPSERT, (user_id, seats, price, SUBSCRIPTION_DAYS, SUBSCRIPTION_DAYS))
+    seats, expires_at = cur.fetchone()
+    cur.execute("SELECT email FROM identity.users WHERE id = %s", (user_id,))
+    row = cur.fetchone()
+    if not row or not row[0]:
+        raise suite_sync.SuiteRejected("user has no email address")
+    suite_sync.put_plan(user_id, row[0], seats, expires_at)
+    return {"seats": seats, "expires_at": expires_at.isoformat()}
+
+
 @router.post("/internal/grant", dependencies=[Depends(require_internal_token)])
 def grant_entitlement(body: GrantRequest):
     """
@@ -305,6 +353,7 @@ def grant_entitlement(body: GrantRequest):
         product not in TIER_PRODUCTS
         and product not in FEATURE_PRODUCTS
         and product not in MAIL_PRODUCTS
+        and product not in SUITE_PRODUCTS
         and credits is None
     ):
         # Wallet top-ups stay inside avry-payments; anything else is unknown and
@@ -367,6 +416,9 @@ def grant_entitlement(body: GrantRequest):
 
             elif product in MAIL_PRODUCTS:
                 detail.update(_grant_mail(cur, body.user_id, product))
+
+            elif product in SUITE_PRODUCTS:
+                detail.update(_grant_suite(cur, body.user_id, product))
 
             elif product in FEATURE_PRODUCTS:
                 features = list(FEATURE_PRODUCTS[product])
@@ -455,6 +507,14 @@ def grant_entitlement(body: GrantRequest):
         conn.rollback()
         logger.error("Mail rejected tenant sync for order %s: %s", body.order_id, e)
         raise HTTPException(status_code=502, detail="Mail service rejected the grant")
+    except suite_sync.SuiteUnavailable as e:
+        conn.rollback()
+        logger.error("Suite sync failed for order %s: %s", body.order_id, e)
+        raise HTTPException(status_code=503, detail="Suite service unavailable")
+    except suite_sync.SuiteRejected as e:
+        conn.rollback()
+        logger.error("Suite rejected the plan for order %s: %s", body.order_id, e)
+        raise HTTPException(status_code=502, detail="Suite service rejected the grant")
     except Exception as e:
         conn.rollback()
         logger.error("Entitlement grant failed for order %s: %s", body.order_id, e)
