@@ -6,6 +6,8 @@ What an account has paid for is read from Postgres (`identity.user_tiers`)
 through `app/services/access.py`.
 """
 
+import hashlib
+import hmac
 import logging
 import os
 import bcrypt
@@ -91,6 +93,21 @@ class PaymentRequiredError(Exception):
         super().__init__("payment_required")
 
 
+# How Aivory Mail stores a password: sha256$<rounds>$<salt>$<hash>, in hex.
+MAIL_HASH = "sha256$"
+
+
+def _verify_mail_hash(password: str, stored: str) -> bool:
+    try:
+        _, rounds, salt, expected = stored.split("$")
+        state = hashlib.sha256(bytes.fromhex(salt) + password.encode()).digest()
+        for _ in range(1, int(rounds)):
+            state = hashlib.sha256(state).digest()
+        return hmac.compare_digest(state, bytes.fromhex(expected))
+    except ValueError:
+        return False
+
+
 class AuthService:
     """Handles authentication, user management, and JWT tokens."""
 
@@ -103,7 +120,22 @@ class AuthService:
         return bcrypt.hashpw(password.encode(), bcrypt.gensalt(12)).decode()
 
     def verify_password(self, password: str, password_hash: str) -> bool:
+        if password_hash.startswith(MAIL_HASH):
+            return _verify_mail_hash(password, password_hash)
         return bcrypt.checkpw(password.encode(), password_hash.encode())
+
+    async def _keep_as_bcrypt(self, user: dict, password: str) -> None:
+        """A password that came from Aivory Mail gets our own format at the first sign-in."""
+        try:
+            pool = await pg.get_pool()
+            await pool.execute(
+                "UPDATE users SET password_hash = $1, updated_at = NOW() "
+                "WHERE id = $2 AND password_hash = $3",
+                self.hash_password(password), user["user_id"], user["password_hash"],
+            )
+        except Exception as e:
+            # The old format still works, so signing in goes on.
+            logger.warning(f"Password format not changed for {user['user_id']}: {type(e).__name__}")
 
     def create_access_token(self, user: dict) -> str:
         payload = {
@@ -361,6 +393,9 @@ class AuthService:
 
         if not self.verify_password(credentials.password, user["password_hash"]):
             raise ValueError("Invalid email or password")
+
+        if pg_up and user["password_hash"].startswith(MAIL_HASH):
+            await self._keep_as_bcrypt(user, credentials.password)
 
         return await self.complete_login(user, pg_up)
 

@@ -2,8 +2,8 @@
 User model for authentication system.
 """
 
-from pydantic import BaseModel, EmailStr
-from typing import Any, List, Optional
+from pydantic import BaseModel, EmailStr, Field
+from typing import Any, List, Literal, Optional
 from datetime import datetime
 
 
@@ -78,6 +78,18 @@ class TokenPair(BaseModel):
 class EmailCode(BaseModel):
     """The code mailed by POST /auth/email/code"""
     code: str
+
+
+class ForgotPassword(BaseModel):
+    """Which form it came from is only logged; the account decides the link."""
+    email: str = Field(max_length=320)
+    audience: Optional[Literal["user", "admin"]] = None
+
+
+class PasswordReset(BaseModel):
+    """The token from the mailed link and the new password"""
+    token: str = Field(max_length=200)
+    new_password: str
 
 
 class TokenRefreshRequest(BaseModel):

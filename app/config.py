@@ -76,7 +76,7 @@ class Settings(BaseSettings):
     smtp_from_email: Optional[str] = None
     auth_from_email: Optional[str] = None
     password_reset_url_base: str = "https://aivory.uk/reset-password"
-    admin_password_reset_url_base: str = "https://admin.aivory.id/admin/reset-password"
+    admin_password_reset_url_base: str = "https://aivory.uk/admin/reset-password"
     password_reset_ttl_minutes: int = 60
     notification_from_email: str = "noreply@aivory.uk"
     workspace_url_base: str = "https://aivory.uk/workspace"
