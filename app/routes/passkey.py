@@ -1,5 +1,7 @@
 """Passkey endpoints, mounted under /api/v1/auth/passkey."""
 import logging
+import os
+import secrets
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Header, HTTPException
@@ -81,6 +83,33 @@ async def login_verify(body: LoginVerify):
         )
     except passkeys.PasskeyError as e:
         raise HTTPException(status_code=401, detail=str(e))
+
+
+class MailSession(BaseModel):
+    credential_id: str
+
+
+@router.post("/internal/mail-session", response_model=AuthResponse)
+async def mail_session(body: MailSession, x_internal_token: Optional[str] = Header(None)):
+    """
+    For Aivory Suite, right after Mail accepted a passkey there: a session for
+    the account of the same person, so that it can pay for Cervo.
+    """
+    expected = os.getenv("SUITE_INTERNAL_TOKEN") or ""
+    if not expected or not secrets.compare_digest((x_internal_token or "").encode(), expected.encode()):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if not await pg.is_available():
+        raise HTTPException(status_code=503, detail="Passkeys are unavailable right now")
+    try:
+        stored = await passkeys.mail_passkey(body.credential_id)
+        user = await pg.get_user_by_id(stored["user_id"]) if stored else None
+        if not user:
+            raise HTTPException(status_code=404, detail="No account")
+        return await auth_service.complete_login({**user, "user_id": user["id"]}, pg_up=True)
+    except PaymentRequiredError:
+        raise HTTPException(status_code=404, detail="No account")
+    except passkeys.PasskeyError as e:
+        raise HTTPException(status_code=503, detail=str(e))
 
 
 @router.get("")
