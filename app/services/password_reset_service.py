@@ -15,14 +15,14 @@ Design notes worth keeping:
 import hashlib
 import logging
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional, Tuple
 
 import bcrypt
 
 from app.config import settings
 from app.database import pg_service as pg
-from app.services import email_service
+from app.services import welcome_email
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,10 @@ ADMIN_ACCOUNT_TYPES = ("admin", "superadmin")
 # Cap on live tokens per account. Without it, repeatedly hitting
 # "forgot password" mints unlimited valid links to the same inbox.
 MAX_ACTIVE_TOKENS = 3
+
+# For requests from the public page, so nobody can flood an inbox.
+RESEND_SECONDS = 60
+MAX_MAILS_PER_DAY = 6
 
 MIN_PASSWORD_LENGTH = 8
 
@@ -76,125 +80,92 @@ async def request_reset(
     email: str,
     audience: Optional[str] = None,
     requested_ip: Optional[str] = None,
+    limited: bool = False,
 ) -> bool:
     """
     Mint a reset token for `email` and mail the link.
 
     Returns True when a mail actually went out — for logging only. Callers must
     respond identically regardless, or they leak which addresses are registered.
+    `limited` is for requests anyone can make: it caps the mails per account.
     """
-    email = (email or "").strip().lower()
+    email = (email or "").strip()
     if not email:
         return False
 
-    user = await pg.get_user_by_email(email)
-    if not user:
-        logger.info("Password reset requested for an unknown address")
-        return False
-    if not user.get("is_active", True):
-        logger.info("Password reset requested for deactivated user %s", user["id"])
-        return False
-
-    account_audience = audience_for(user.get("account_type"))
-    # An admin asking through the public site should still get the admin link:
-    # the account decides the surface, not the form that was submitted.
-    if audience and audience != account_audience:
-        logger.info(
-            "Reset requested via the %s form for a %s account; sending the %s link",
-            audience, user.get("account_type"), account_audience,
-        )
-    audience = account_audience
-
     pool = await pg.get_pool()
-
-    # Retire the oldest live tokens once the cap is reached, rather than
-    # refusing the request — someone who never received the first mail must
-    # still be able to ask again.
-    await pool.execute(
-        """
-        UPDATE password_reset_tokens
-           SET used_at = NOW()
-         WHERE user_id = $1
-           AND used_at IS NULL
-           AND expires_at > NOW()
-           AND id NOT IN (
-               SELECT id FROM password_reset_tokens
-                WHERE user_id = $1 AND used_at IS NULL AND expires_at > NOW()
-                ORDER BY created_at DESC
-                LIMIT $2
-           )
-        """,
-        user["id"], MAX_ACTIVE_TOKENS - 1,
-    )
-
     token = secrets.token_urlsafe(32)
-    expires_at = datetime.now(timezone.utc) + timedelta(
-        minutes=settings.password_reset_ttl_minutes
-    )
-    await pool.execute(
-        """
-        INSERT INTO password_reset_tokens
-            (user_id, token_hash, audience, expires_at, requested_ip)
-        VALUES ($1, $2, $3, $4, $5)
-        """,
-        user["id"], _hash_token(token), audience, expires_at, requested_ip,
-    )
-
-    link = _reset_url(token, audience)
     minutes = settings.password_reset_ttl_minutes
-    name = user.get("full_name") or user.get("username") or "there"
-
-    text = (
-        "Hi " + str(name) + ",\n\n"
-        "We received a request to reset the password for your Aivory account.\n"
-        "Open this link to choose a new one (it expires in "
-        + str(minutes) + " minutes):\n\n"
-        + link + "\n\n"
-        "If you didn't ask for this, you can ignore this email - your password "
-        "stays as it is.\n\n"
-        "- Aivory"
-    )
-    html = _reset_email_html(name=str(name), link=link, minutes=minutes)
-
-    sent = await email_service.send_email(
-        email, "Reset your Aivory password", html, text
-    )
-    if not sent:
-        # The token is still valid; an admin can re-issue or set one directly.
-        logger.warning(
-            "Reset token minted for %s but the email did not go out", user["id"]
+    async with pool.acquire() as conn, conn.transaction():
+        # Some addresses were stored with capitals; people rarely type them back.
+        # The row lock makes parallel requests queue for the limits below.
+        user = await conn.fetchrow(
+            "SELECT id, email, account_type, is_active FROM users WHERE lower(email) = lower($1) "
+            "ORDER BY email = $1 DESC LIMIT 1 FOR UPDATE",
+            email,
         )
+        if not user:
+            logger.info("Password reset requested for an unknown address")
+            return False
+        if not user["is_active"]:
+            logger.info("Password reset requested for deactivated user %s", user["id"])
+            return False
+
+        if limited:
+            recent = await conn.fetchrow(
+                "SELECT count(*) AS day, "
+                "count(*) FILTER (WHERE created_at > now() - make_interval(secs => $2)) AS minute "
+                "FROM password_reset_tokens WHERE user_id = $1 AND created_at > now() - interval '1 day'",
+                user["id"], RESEND_SECONDS,
+            )
+            if recent["minute"] or recent["day"] >= MAX_MAILS_PER_DAY:
+                logger.info("Password reset for %s not mailed: asked too often", user["id"])
+                return False
+
+        account_audience = audience_for(user["account_type"])
+        # An admin asking through the public site should still get the admin link:
+        # the account decides the surface, not the form that was submitted.
+        if audience and audience != account_audience:
+            logger.info(
+                "Reset requested via the %s form for a %s account; sending the %s link",
+                audience, user["account_type"], account_audience,
+            )
+        audience = account_audience
+
+        # Retire the oldest live tokens once the cap is reached, rather than
+        # refusing the request — someone who never received the first mail must
+        # still be able to ask again.
+        await conn.execute(
+            """
+            UPDATE password_reset_tokens
+               SET used_at = NOW()
+             WHERE user_id = $1
+               AND used_at IS NULL
+               AND expires_at > NOW()
+               AND id NOT IN (
+                   SELECT id FROM password_reset_tokens
+                    WHERE user_id = $1 AND used_at IS NULL AND expires_at > NOW()
+                    ORDER BY created_at DESC
+                    LIMIT $2
+               )
+            """,
+            user["id"], MAX_ACTIVE_TOKENS - 1,
+        )
+        token_id = await conn.fetchval(
+            """
+            INSERT INTO password_reset_tokens
+                (user_id, token_hash, audience, expires_at, requested_ip)
+            VALUES ($1, $2, $3, now() + make_interval(mins => $4), $5) RETURNING id
+            """,
+            user["id"], _hash_token(token), audience, minutes, (requested_ip or "")[:45] or None,
+        )
+
+    sent = await welcome_email.send_reset(user["email"], _reset_url(token, audience), minutes)
+    if not sent:
+        # Nobody has this link, and it must not count towards the limits.
+        await pool.execute("DELETE FROM password_reset_tokens WHERE id = $1", token_id)
+        logger.warning("The password reset email for %s did not go out", user["id"])
     return sent
-
-
-def _reset_email_html(name: str, link: str, minutes: int) -> str:
-    """The reset mail body. Inline styles only — mail clients strip <style>."""
-    return (
-        '<!doctype html><html><body style="margin:0;padding:24px;background:#0f1310;'
-        'font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#e8ece4">'
-        '<div style="max-width:520px;margin:0 auto;background:#161b16;'
-        'border:1px solid #2a322a;border-radius:12px;padding:32px">'
-        '<h1 style="margin:0 0 16px;font-size:20px;font-weight:600;color:#ffffff">'
-        'Reset your password</h1>'
-        '<p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#c3cbbc">'
-        'Hi ' + name + ',</p>'
-        '<p style="margin:0 0 24px;font-size:14px;line-height:1.6;color:#c3cbbc">'
-        'We received a request to reset the password for your Aivory account. '
-        'Choose a new one using the button below &mdash; the link expires in '
-        + str(minutes) + ' minutes.</p>'
-        '<p style="margin:0 0 24px">'
-        '<a href="' + link + '" style="display:inline-block;background:#b2cca2;'
-        'color:#0f1310;text-decoration:none;font-weight:600;font-size:14px;'
-        'padding:12px 24px;border-radius:8px">Choose a new password</a></p>'
-        '<p style="margin:0 0 8px;font-size:12px;line-height:1.6;color:#7d8878">'
-        'If the button does not work, paste this into your browser:</p>'
-        '<p style="margin:0 0 24px;font-size:12px;line-height:1.6;color:#7d8878;'
-        'word-break:break-all">' + link + '</p>'
-        '<p style="margin:0;font-size:12px;line-height:1.6;color:#7d8878">'
-        'If you did not ask for this, you can ignore this email &mdash; your '
-        'password stays as it is.</p>'
-        '</div></body></html>'
-    )
 
 
 async def peek(token: str) -> Optional[dict]:

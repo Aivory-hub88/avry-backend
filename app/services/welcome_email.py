@@ -195,6 +195,23 @@ def code(email, digits, minutes):
     return f"{digits} is your Aivory code", _shell(137, 20, "AIVORY", "Confirm", "Email", body), text
 
 
+def reset(email, link, minutes):
+    """The link that sets a new password. Returns (subject, html, text)."""
+    ignore = "If you did not ask for this, ignore this email. Your password stays as it is."
+    body = (
+        _headline("New password")
+        + _lead("Someone asked to reset the password of your Aivory account. Choose a new one with the button below.")
+        + _block("Your sign-in", _address(email), 22, f"Link valid for {minutes} minutes")
+        + _button("Choose a new password", _esc(link))
+        + f'<div style="font-family:{SANS};font-size:13px;line-height:19px;color:{GREY};margin-top:22px">{ignore}</div>'
+        + f'<div style="font-family:{MONO};font-size:11px;line-height:17px;color:{GREY};margin-top:14px;word-break:break-all">{_esc(link)}</div>'
+        + _ruler()
+        + _footer("From", 'Aivory AI<br><a href="https://aivory.uk" style="color:#77756e">aivory.uk</a>'))
+    text = "\n".join(["Reset your Aivory password", "", f"Choose a new password for {email}. The link is valid for {minutes} minutes:",
+                      "", link, "", ignore])
+    return "Reset your Aivory password", _shell(137, 20, "AIVORY", "Password", "Account", body), text
+
+
 def mail(address, date, until):
     """For a new Aivory Mail mailbox. Never carries a password. Returns (subject, html, text)."""
     steps = [
@@ -255,6 +272,10 @@ async def send_account_welcome(email: str) -> None:
 
 async def send_code(email: str, digits: str, minutes: int) -> bool:
     return await _send(email, "Aivory <noreply@aivory.uk>", "welcome-aivory.png", code(email, digits, minutes))
+
+
+async def send_reset(email: str, link: str, minutes: int) -> bool:
+    return await _send(email, "Aivory <noreply@aivory.uk>", "welcome-aivory.png", reset(email, link, minutes))
 
 
 async def send_mailbox_welcome(email: str, address: str, paid_until: Optional[str]) -> None:

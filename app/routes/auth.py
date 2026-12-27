@@ -8,10 +8,10 @@ from typing import Optional
 
 from app.models.user import (
     UserCreate, UserLogin, UserResponse, 
-    EmailCode, TokenPair, TokenRefreshRequest, AuthResponse
+    EmailCode, ForgotPassword, PasswordReset, TokenPair, TokenRefreshRequest, AuthResponse
 )
 from app.services.auth_service import AuthService, PaymentRequiredError
-from app.services import email_verification_service, turnstile, welcome_email
+from app.services import email_verification_service, password_reset_service, turnstile, welcome_email
 from app.database.db_service import DatabaseService
 from app.utils.cache import cache_user, get_cached_user
 
@@ -309,6 +309,40 @@ async def verify_email(body: EmailCode, authorization: Optional[str] = Header(No
     except email_verification_service.VerificationError as e:
         raise HTTPException(status_code=e.status, detail=str(e))
     return {"success": True, "access_token": auth_service.create_access_token(user)}
+
+
+async def _mail_reset_link(email: str, audience: Optional[str], ip: Optional[str]) -> None:
+    try:
+        await password_reset_service.request_reset(email, audience, ip, limited=True)
+    except Exception as e:
+        logger.error(f"Password reset mail failed: {type(e).__name__}: {e}")
+
+
+@router.post("/forgot-password")
+async def forgot_password(body: ForgotPassword, request: Request, background: BackgroundTasks):
+    """
+    Mail a reset link. The answer is the same for every address, and is given
+    before the lookup, so neither it nor its timing says who has an account.
+    """
+    ip = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else None)
+    background.add_task(_mail_reset_link, body.email, body.audience, ip)
+    return {"success": True, "message": "If that email is registered, a reset link is on its way."}
+
+
+@router.get("/reset-password/check")
+async def check_reset_link(token: str = ""):
+    """Whether a link still works, without using it up."""
+    row = await password_reset_service.peek(token)
+    return {"valid": True, "email": row["email"]} if row else {"valid": False}
+
+
+@router.post("/reset-password")
+async def reset_password(body: PasswordReset):
+    """Set a new password with a mailed link. Ends every session of the account."""
+    ok, message = await password_reset_service.consume(body.token, body.new_password)
+    if not ok:
+        raise HTTPException(status_code=400, detail=message)
+    return {"success": True, "message": message}
 
 
 @router.post("/migrate-ids")
