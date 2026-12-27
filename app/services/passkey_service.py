@@ -10,11 +10,15 @@ carries the challenge between the options call and the verify call. It is
 never accepted as an access or refresh token (see token_kinds).
 """
 import json
+import logging
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import cbor2
+import httpx
 import jwt
 from webauthn import (
     generate_authentication_options,
@@ -33,6 +37,8 @@ from webauthn.helpers.structs import (
 
 from app.database import pg_service as pg
 from app.services.jwt_secret import JWT_SECRET
+
+logger = logging.getLogger(__name__)
 
 CHALLENGE_TYPE = "passkey_challenge"
 CHALLENGE_TTL_SECONDS = 300
@@ -158,10 +164,62 @@ def login_options() -> dict:
     }
 
 
+def _cose(key: dict) -> bytes:
+    """A public key as Aivory Mail (webauthn-rs) stores it, in the form we verify with."""
+    if key["type_"] == "ES256" and key["key"]["EC_EC2"]["curve"] == "SECP256R1":
+        point = key["key"]["EC_EC2"]
+        cose = {1: 2, 3: -7, -1: 1, -2: base64url_to_bytes(point["x"]), -3: base64url_to_bytes(point["y"])}
+    elif key["type_"] == "RS256":
+        rsa = key["key"]["RSA"]
+        # The exponent is a list of three bytes there.
+        e = rsa["e"]
+        cose = {1: 3, 3: -257, -1: base64url_to_bytes(rsa["n"]), -2: bytes(e) if isinstance(e, list) else base64url_to_bytes(e)}
+    else:
+        raise ValueError("key type")
+    return cbor2.dumps(cose)
+
+
+async def mail_passkey(credential_id: str) -> Optional[dict]:
+    """
+    A passkey that was made in Aivory Mail, if it belongs to an account here.
+
+    Both share the relying party id, so the browser offers it on aivory.uk too.
+    Mail is asked every time and nothing is copied: a passkey removed there
+    stops working here. Mail answers only for addresses in a verified domain,
+    and the account must have confirmed that same address.
+    """
+    base = (os.getenv("MAIL_API_URL") or "").strip().rstrip("/")
+    token = os.getenv("MAIL_INTERNAL_TOKEN") or ""
+    if not base or not token or not re.fullmatch(r"[A-Za-z0-9_-]{16,1400}", credential_id):
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8) as client:
+            res = await client.get(f"{base}/v1/internal/passkeys/{credential_id}", headers={"x-internal-token": token})
+        if res.status_code == 404:
+            return None
+        res.raise_for_status()
+        data = res.json()["data"]
+        stored = data["passkey"]["cred"]
+        public_key = _cose(stored["cred"])
+    except Exception as e:
+        logger.error("Mail could not be asked about a passkey: %s", type(e).__name__)
+        raise PasskeyError("Passkey sign-in is unavailable right now, use your password")
+    user = await pg.get_confirmed_user(data["email"])
+    if not user:
+        return None
+    return {
+        "user_id": user["id"],
+        "credential_id": credential_id,
+        "public_key": bytes_to_base64url(public_key),
+        "sign_count": stored["counter"],
+    }
+
+
 async def verify_login(challenge_token: str, credential: dict) -> dict:
     """Return the user row that owns the asserted passkey."""
     challenge = await _open_challenge(challenge_token, "login")
-    stored = await pg.get_passkey(credential.get("id") or "")
+    credential_id = str(credential.get("id") or "")
+    stored = await pg.get_passkey(credential_id) or await mail_passkey(credential_id)
     if not stored:
         raise PasskeyError("Passkey not recognised")
     try:

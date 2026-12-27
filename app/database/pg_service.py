@@ -438,6 +438,17 @@ async def get_user_by_email(email: str) -> Optional[dict]:
     return dict(row) if row else None
 
 
+async def get_confirmed_user(email: str) -> Optional[dict]:
+    """The active account that has shown it can read this inbox, if there is exactly one."""
+    pool = await get_pool()
+    rows = await pool.fetch(
+        "SELECT id FROM users WHERE lower(email) = lower($1) AND is_active = true "
+        "AND email_verified_at IS NOT NULL LIMIT 2",
+        email,
+    )
+    return await get_user_by_id(rows[0]["id"]) if len(rows) == 1 else None
+
+
 async def get_user_by_id(user_id: str) -> Optional[dict]:
     pool = await get_pool()
     row = await pool.fetchrow(
