@@ -157,6 +157,13 @@ except Exception as e:
     agent_roster_router = None
 
 try:
+    from app.routes.suite_agents import router as suite_agents_router
+    print("[✓] Suite agents routes registered")
+except Exception as e:
+    print(f"[!] Warning: Could not import suite agents routes: {e}")
+    suite_agents_router = None
+
+try:
     from app.routes.credits import router as credits_router
     print("[✓] Credits routes registered")
 except Exception as e:
@@ -325,6 +332,8 @@ if agent_profiles_router:
     app.include_router(agent_profiles_router)
 if agent_roster_router:
     app.include_router(agent_roster_router)
+if suite_agents_router:
+    app.include_router(suite_agents_router)
 if active_agents_router:
     app.include_router(active_agents_router)
 if teams_router:
