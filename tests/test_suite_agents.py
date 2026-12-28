@@ -68,3 +68,10 @@ def test_the_name_a_person_gave_is_used(ask):
 @pytest.mark.parametrize("headers", [{}, {"x-internal-token": "wrong"}])
 def test_only_our_servers_can_ask(ask, headers):
     assert ask(access.decide("superadmin"), headers).status_code == 403
+
+
+def test_the_program_that_runs_has_the_route():
+    # The container starts main.py, not app/main.py.
+    import main
+
+    assert "/api/v1/suite-agents/internal/{user_id}" in [getattr(r, "path", "") for r in main.app.routes]

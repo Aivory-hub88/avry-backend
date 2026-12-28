@@ -290,6 +290,13 @@ except Exception as e:
     print(f"[!] Agent roster routes failed: {e}")
 
 try:
+    from app.routes.suite_agents import router as suite_agents_router
+    app.include_router(suite_agents_router)
+    print("[OK] Suite agents routes registered")
+except Exception as e:
+    print(f"[!] Suite agents routes failed: {e}")
+
+try:
     from app.routes.active_agents import router as active_agents_router
     app.include_router(active_agents_router)
     print("[OK] Active agents routes registered")
