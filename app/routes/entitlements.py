@@ -116,6 +116,8 @@ GIB = 1024 ** 3
 # and prices live in avry-payments' pricing.py; keep in step. The price is only
 # used to convert the days that are left when a team changes size.
 SUITE_PRODUCTS = {"suite_5": (5, 10), "suite_10": (10, 19), "suite_15": (15, 29)}
+COMPASS_PRODUCTS = {"compass_starter": (1, 19), "compass_growth": (3, 39), "compass_team": (10, 69)}
+DRIVE_STORAGE_PRODUCTS = {"drive_storage_200": (200, 3), "drive_storage_500": (500, 6), "drive_storage_1000": (1000, 10), "drive_storage_2000": (2000, 18)}
 
 SUBSCRIPTION_DAYS = 31
 ANNUAL_SUBSCRIPTION_DAYS = 365
@@ -354,6 +356,8 @@ def grant_entitlement(body: GrantRequest):
         and product not in FEATURE_PRODUCTS
         and product not in MAIL_PRODUCTS
         and product not in SUITE_PRODUCTS
+        and product not in COMPASS_PRODUCTS
+        and product not in DRIVE_STORAGE_PRODUCTS
         and credits is None
     ):
         # Wallet top-ups stay inside avry-payments; anything else is unknown and
@@ -419,6 +423,58 @@ def grant_entitlement(body: GrantRequest):
 
             elif product in SUITE_PRODUCTS:
                 detail.update(_grant_suite(cur, body.user_id, product))
+
+            elif product in COMPASS_PRODUCTS:
+                companies, _price = COMPASS_PRODUCTS[product]
+                cur.execute(
+                    """
+                    INSERT INTO identity.user_tiers (user_id, tier, features, updated_at)
+                    VALUES (%s, 'free', %s::jsonb, now())
+                    ON CONFLICT (user_id) DO UPDATE
+                       SET features = (
+                               SELECT COALESCE(jsonb_agg(DISTINCT f), '[]'::jsonb)
+                               FROM jsonb_array_elements(
+                                   COALESCE(identity.user_tiers.features, '[]'::jsonb)
+                                   || EXCLUDED.features
+                               ) AS f
+                           ),
+                           updated_at = now()
+                    RETURNING features
+                    """,
+                    (body.user_id, json.dumps([product])),
+                )
+                cur.execute(
+                    "UPDATE identity.users SET account_type='paid', updated_at=now() "
+                    "WHERE id=%s AND account_type NOT IN ('admin','superadmin','demo','partner')",
+                    (body.user_id,),
+                )
+                detail.update({"compass_plan": product, "companies": companies})
+
+            elif product in DRIVE_STORAGE_PRODUCTS:
+                storage_gb, _price = DRIVE_STORAGE_PRODUCTS[product]
+                cur.execute(
+                    """
+                    INSERT INTO identity.user_tiers (user_id, tier, features, updated_at)
+                    VALUES (%s, 'free', %s::jsonb, now())
+                    ON CONFLICT (user_id) DO UPDATE
+                       SET features = (
+                               SELECT COALESCE(jsonb_agg(DISTINCT f), '[]'::jsonb)
+                               FROM jsonb_array_elements(
+                                   COALESCE(identity.user_tiers.features, '[]'::jsonb)
+                                   || EXCLUDED.features
+                               ) AS f
+                           ),
+                           updated_at = now()
+                    RETURNING features
+                    """,
+                    (body.user_id, json.dumps([product])),
+                )
+                cur.execute(
+                    "UPDATE identity.users SET account_type='paid', updated_at=now() "
+                    "WHERE id=%s AND account_type NOT IN ('admin','superadmin','demo','partner')",
+                    (body.user_id,),
+                )
+                detail.update({"drive_storage": product, "storage_gb": storage_gb})
 
             elif product in FEATURE_PRODUCTS:
                 features = list(FEATURE_PRODUCTS[product])
