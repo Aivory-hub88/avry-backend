@@ -83,6 +83,65 @@ class UpsertConversationRequest(BaseModel):
     baseUpdatedAt: Optional[int] = Field(default=None, ge=0)
 
 
+# Messages the server writes itself (ADR-028 automation results). A client holding an
+# older copy of the thread does not have them, so its save must not drop them.
+_SERVER_MESSAGE_PREFIX = "automation-"
+
+
+def _keep_server_messages(stored: Any, incoming: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    have = {m.get("id") for m in incoming}
+    merged = list(incoming)
+    for m in stored if isinstance(stored, list) else []:
+        if not str(m.get("id", "")).startswith(_SERVER_MESSAGE_PREFIX) or m.get("id") in have:
+            continue
+        at = m.get("startedAt") or 0
+        index = next((i for i, o in enumerate(merged) if (o.get("startedAt") or 0) > at), len(merged))
+        merged.insert(index, m)
+    return merged[-100:]
+
+
+def post_automation_message(user_id: str, agent_type: str, message: Dict[str, Any], title: str) -> None:
+    """Add a server-written message to the user's newest own thread with this agent,
+    or start one. Group Room threads carry no agent_type, so they are never picked."""
+    now = int(time.time() * 1000)
+    with _connect() as conn:
+        with conn.cursor() as cur:
+            _ensure_schema(cur)
+            cur.execute(
+                """
+                SELECT session_id, messages FROM product.console_conversations
+                WHERE user_id = %s AND agent_type = %s AND deleted_at IS NULL
+                ORDER BY updated_at DESC
+                LIMIT 1
+                FOR UPDATE
+                """,
+                (user_id, agent_type),
+            )
+            thread = cur.fetchone()
+            if thread is None:
+                cur.execute(
+                    """
+                    INSERT INTO product.console_conversations
+                        (user_id, session_id, title, agent_type, messages, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
+                    ON CONFLICT (user_id, session_id) DO NOTHING
+                    """,
+                    (user_id, message["id"], title[:200], agent_type, json.dumps([message]), now, now),
+                )
+            else:
+                messages = thread[1] if isinstance(thread[1], list) else []
+                if not any(m.get("id") == message["id"] for m in messages):
+                    cur.execute(
+                        """
+                        UPDATE product.console_conversations
+                           SET messages = %s::jsonb, updated_at = GREATEST(updated_at + 1, %s)
+                         WHERE user_id = %s AND session_id = %s
+                        """,
+                        (json.dumps((messages + [message])[-100:]), now, user_id, thread[0]),
+                    )
+        conn.commit()
+
+
 def _to_conversation(row) -> Dict[str, Any]:
     return {
         "id": row[0],
@@ -153,6 +212,14 @@ def upsert_conversation(
     with _connect() as conn:
         with conn.cursor() as cur:
             _ensure_schema(cur)
+            cur.execute(
+                "SELECT messages FROM product.console_conversations"
+                " WHERE user_id = %s AND session_id = %s AND deleted_at IS NULL FOR UPDATE",
+                (user_id, sid),
+            )
+            stored = cur.fetchone()
+            if stored:
+                cleaned_msgs = _keep_server_messages(stored[0], cleaned_msgs)
             cur.execute(
                 """
                 INSERT INTO product.console_conversations
