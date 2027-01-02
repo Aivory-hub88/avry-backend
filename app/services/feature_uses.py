@@ -6,6 +6,11 @@ Each one-time product includes USES_PER_PURCHASE runs:
     ai_snapshot   -> 3 Business Operations Assessments   (feature "snapshot")
     ai_blueprint  -> 3 Transformation Blueprints + Roadmaps (feature "blueprint")
     ai_fullstack  -> 3 full cycles: 3 assessments and 3 blueprints
+    ai_starter    -> the same 3 full cycles (the packages differ only in the
+                     plan month they include)
+
+The two single products are no longer sold (avry-payments refuses new orders);
+their lines stay because earlier purchases still hold runs.
 
 Before this, buying a product turned a flag on for good and the generators had
 no gate at all, so "per use" on the pricing page was not true.
