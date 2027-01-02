@@ -75,7 +75,7 @@ def _patched(conn):
 
 class RecordRunTests(unittest.TestCase):
     def test_owner_comes_from_the_schedule_row(self):
-        conn = _Conn(one=[("owner-1", "customer_service", "Daily recap")])
+        conn = _Conn(one=[("owner-1", "customer_service", "Daily recap", [], "text")])
         with _patched(conn):
             s.internal_record_run(SCHEDULE, _report(summary="done"))
         sql, params = conn.executed[1]
