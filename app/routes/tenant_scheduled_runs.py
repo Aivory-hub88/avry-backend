@@ -67,6 +67,7 @@ from pydantic import BaseModel, Field, field_validator
 from app.database.db_service import DatabaseService
 from app.routes.agent_actions import get_current_user_payload, require_internal_token
 from app.routes.agent_profiles import AGENT_TYPES, load_profile_internal
+from app.routes.console_conversations import post_automation_message
 from app.services import tiers
 from app.services.telegram_service import is_superadmin, load_user_record
 
@@ -964,7 +965,7 @@ def internal_record_run(schedule_id: UUID, body: RunReportRequest):
         _ensure_schema(conn)
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT user_id, agent_type FROM product.tenant_scheduled_runs"
+                "SELECT user_id, agent_type, name FROM product.tenant_scheduled_runs"
                 " WHERE id = %s AND deleted_at IS NULL",
                 (str(schedule_id),),
             )
@@ -989,6 +990,8 @@ def internal_record_run(schedule_id: UUID, body: RunReportRequest):
                     body.summary, body.error, body.started_at, body.finished_at,
                 ),
             )
+            # 0 for a repeated or late report, so a result is posted to the chat once.
+            recorded = cur.rowcount == 1
             cur.execute(
                 "DELETE FROM product.automation_runs"
                 " WHERE schedule_id = %s AND started_at < now() - make_interval(days => %s)",
@@ -1002,4 +1005,33 @@ def internal_record_run(schedule_id: UUID, body: RunReportRequest):
         raise HTTPException(status_code=503, detail="Scheduled-run store unavailable")
     finally:
         conn.close()
+    if recorded and body.status != "running":
+        _post_to_chat(owner, body)
     return {"status": "ok", "id": str(body.run_id)}
+
+
+def _post_to_chat(owner, body: RunReportRequest) -> None:
+    """Show a finished run in the agent's chat. The run is already recorded, so a
+    failure here is logged and never turns the report into an error."""
+    user_id, agent_type, name = owner
+    if body.status == "ok":
+        text = body.summary or "The run finished without a written result."
+    else:
+        text = "This run did not finish. It will try again at its next scheduled time."
+    at = int((body.finished_at or body.started_at).timestamp() * 1000)
+    try:
+        post_automation_message(
+            user_id,
+            agent_type,
+            {
+                "id": f"automation-{body.run_id}",
+                "role": "assistant",
+                "agentType": agent_type,
+                "content": f"**Automation: {name}**\n\n{text}",
+                "startedAt": at,
+                "endedAt": at,
+            },
+            name,
+        )
+    except Exception as e:
+        logger.error(f"run {body.run_id} was not posted to the chat: {e}")
