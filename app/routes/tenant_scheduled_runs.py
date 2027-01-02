@@ -61,14 +61,14 @@ from typing import Optional
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from app.database.db_service import DatabaseService
 from app.routes.agent_actions import get_current_user_payload, require_internal_token
 from app.routes.agent_profiles import AGENT_TYPES, load_profile_internal
-from app.routes.console_conversations import post_automation_message
 from app.services import tiers
+from app.services.automation_delivery import CHANNELS, MEDIUMS, deliver
 from app.services.telegram_service import is_superadmin, load_user_record
 
 logger = logging.getLogger(__name__)
@@ -94,6 +94,13 @@ _MAX_SCHEDULES_BY_TIER = {
 
 #: Smallest step allowed in the minute field. See `_reject_runaway_frequency`.
 _MIN_MINUTE_STEP = 15
+
+#: Added to the prompt the scheduler receives, never to the one the user edits.
+_DELIVERY_NOTE = {
+    "document": "\n\nWrite the full result in your answer. It is turned into a file for the user, so do not create one.",
+    "sheet": "\n\nGive the data as one markdown table in your answer. It is turned into a spreadsheet, so do not create one.",
+}
+_NO_SELF_SEND = "\n\nThe answer is delivered to the user for you. Do not send it yourself."
 
 #: ADR-028: how much of a run's output is kept, and for how long.
 _MAX_SUMMARY_LEN = 4000
@@ -129,6 +136,10 @@ CREATE INDEX IF NOT EXISTS tenant_scheduled_runs_live_idx
 ALTER TABLE product.tenant_scheduled_runs
     ADD COLUMN IF NOT EXISTS last_lapsed_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS last_lapsed_tool TEXT;
+-- ADR-028: where a run's result goes besides the chat, and in what form.
+ALTER TABLE product.tenant_scheduled_runs
+    ADD COLUMN IF NOT EXISTS channels TEXT[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS medium TEXT NOT NULL DEFAULT 'text';
 -- ADR-028 phase 1: one row per firing, reported by Cerveau.
 CREATE TABLE IF NOT EXISTS product.automation_runs (
     id            UUID PRIMARY KEY,
@@ -157,7 +168,7 @@ _schema_ready = False
 _LIST_COLUMNS = (
     "id, agent_type, name, prompt, cron_expression, timezone, enabled, status, "
     "status_detail, last_synced_at, created_at, updated_at, "
-    "last_lapsed_at, last_lapsed_tool"
+    "last_lapsed_at, last_lapsed_tool, channels, medium"
 )
 
 
@@ -392,12 +403,37 @@ def _validate_timezone(tz: str) -> str:
 # ── Request models ───────────────────────────────────────────────────────
 
 
+def _check_channels(values: list[str]) -> list[str]:
+    unknown = [v for v in values if v not in CHANNELS]
+    if unknown:
+        raise ValueError(f"channels may only be: {', '.join(CHANNELS)}")
+    return [c for c in CHANNELS if c in values]
+
+
+def _check_medium(value: str) -> str:
+    if value not in MEDIUMS:
+        raise ValueError(f"medium must be one of: {', '.join(MEDIUMS)}")
+    return value
+
+
 class CreateScheduledRunRequest(BaseModel):
     agent_type: str
     name: str = Field(..., min_length=1, max_length=60)
     prompt: str = Field(..., min_length=1, max_length=_MAX_PROMPT_LEN)
     cron_expression: str = Field(..., min_length=1, max_length=200)
     timezone: str = Field(..., min_length=1, max_length=64)
+    channels: list[str] = Field(default_factory=list)
+    medium: str = "text"
+
+    @field_validator("channels")
+    @classmethod
+    def _channels(cls, v: list[str]) -> list[str]:
+        return _check_channels(v)
+
+    @field_validator("medium")
+    @classmethod
+    def _medium(cls, v: str) -> str:
+        return _check_medium(v)
 
     @field_validator("name")
     @classmethod
@@ -415,6 +451,18 @@ class UpdateScheduledRunRequest(BaseModel):
     prompt: Optional[str] = Field(None, min_length=1, max_length=_MAX_PROMPT_LEN)
     cron_expression: Optional[str] = Field(None, min_length=1, max_length=200)
     timezone: Optional[str] = Field(None, min_length=1, max_length=64)
+    channels: Optional[list[str]] = None
+    medium: Optional[str] = None
+
+    @field_validator("channels")
+    @classmethod
+    def _channels(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        return _check_channels(v) if v is not None else None
+
+    @field_validator("medium")
+    @classmethod
+    def _medium(cls, v: Optional[str]) -> Optional[str]:
+        return _check_medium(v) if v is not None else None
 
     @field_validator("name")
     @classmethod
@@ -428,7 +476,7 @@ def _row_to_dict(row) -> dict:
     (
         row_id, agent_type, name, prompt, cron_expression, tz,
         enabled, status, status_detail, last_synced_at, created_at, updated_at,
-        last_lapsed_at, last_lapsed_tool,
+        last_lapsed_at, last_lapsed_tool, channels, medium,
     ) = row
     return {
         "id": str(row_id),
@@ -452,6 +500,8 @@ def _row_to_dict(row) -> dict:
         # went unanswered.
         "last_lapsed_at": last_lapsed_at.isoformat() if last_lapsed_at else None,
         "last_lapsed_tool": last_lapsed_tool,
+        "channels": list(channels or []),
+        "medium": medium,
     }
 
 
@@ -503,13 +553,14 @@ def create_scheduled_run(
             cur.execute(
                 f"""
                 INSERT INTO product.tenant_scheduled_runs
-                    (user_id, agent_type, name, prompt, cron_expression, timezone)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                    (user_id, agent_type, name, prompt, cron_expression, timezone, channels, medium)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING {_LIST_COLUMNS}
                 """,
                 (
                     user["user_id"], body.agent_type, body.name,
                     body.prompt, body.cron_expression, body.timezone,
+                    body.channels, body.medium,
                 ),
             )
             row = cur.fetchone()
@@ -593,6 +644,10 @@ def update_scheduled_run(
     if body.timezone is not None:
         _validate_timezone(body.timezone)
         updates.append(("timezone", body.timezone))
+    if body.channels is not None:
+        updates.append(("channels", body.channels))
+    if body.medium is not None:
+        updates.append(("medium", body.medium))
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
 
@@ -754,18 +809,18 @@ def delete_scheduled_run(run_id: str, user: dict = Depends(get_current_user_payl
 
 
 _INTERNAL_COLUMNS = (
-    "id, user_id, agent_type, name, prompt, cron_expression, timezone, enabled, status"
+    "id, user_id, agent_type, name, prompt, cron_expression, timezone, enabled, status, channels, medium"
 )
 
 
 def _internal_row_to_dict(row) -> dict:
-    row_id, user_id, agent_type, name, prompt, cron_expression, tz, enabled, status = row
+    row_id, user_id, agent_type, name, prompt, cron_expression, tz, enabled, status, channels, medium = row
     return {
         "id": str(row_id),
         "user_id": user_id,
         "agent_type": agent_type,
         "name": name,
-        "prompt": prompt,
+        "prompt": prompt + _DELIVERY_NOTE.get(medium, "") + (_NO_SELF_SEND if channels else ""),
         "cron_expression": cron_expression,
         "timezone": tz,
         "enabled": enabled,
@@ -952,7 +1007,9 @@ class RunReportRequest(BaseModel):
 
 
 @router.post("/internal/{schedule_id}/runs", dependencies=[Depends(require_internal_token)])
-def internal_record_run(schedule_id: UUID, body: RunReportRequest):
+def internal_record_run(
+    schedule_id: UUID, body: RunReportRequest, background: BackgroundTasks = None,
+):
     """Record a firing (ADR-028 phase 1).
 
     The owner is copied from the schedule row, never taken from the caller. A
@@ -965,7 +1022,7 @@ def internal_record_run(schedule_id: UUID, body: RunReportRequest):
         _ensure_schema(conn)
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT user_id, agent_type, name FROM product.tenant_scheduled_runs"
+                "SELECT user_id, agent_type, name, channels, medium FROM product.tenant_scheduled_runs"
                 " WHERE id = %s AND deleted_at IS NULL",
                 (str(schedule_id),),
             )
@@ -1005,33 +1062,27 @@ def internal_record_run(schedule_id: UUID, body: RunReportRequest):
         raise HTTPException(status_code=503, detail="Scheduled-run store unavailable")
     finally:
         conn.close()
-    if recorded and body.status != "running":
-        _post_to_chat(owner, body)
+    if recorded and body.status != "running" and background is not None:
+        # After the answer: a slow channel must not hold up Cerveau's report.
+        background.add_task(deliver, **_delivery(owner, body))
     return {"status": "ok", "id": str(body.run_id)}
 
 
-def _post_to_chat(owner, body: RunReportRequest) -> None:
-    """Show a finished run in the agent's chat. The run is already recorded, so a
-    failure here is logged and never turns the report into an error."""
-    user_id, agent_type, name = owner
-    if body.status == "ok":
+def _delivery(owner, body: RunReportRequest) -> dict:
+    user_id, agent_type, name, channels, medium = owner
+    ok = body.status == "ok"
+    if ok:
         text = body.summary or "The run finished without a written result."
     else:
         text = "This run did not finish. It will try again at its next scheduled time."
-    at = int((body.finished_at or body.started_at).timestamp() * 1000)
-    try:
-        post_automation_message(
-            user_id,
-            agent_type,
-            {
-                "id": f"automation-{body.run_id}",
-                "role": "assistant",
-                "agentType": agent_type,
-                "content": f"**Automation: {name}**\n\n{text}",
-                "startedAt": at,
-                "endedAt": at,
-            },
-            name,
-        )
-    except Exception as e:
-        logger.error(f"run {body.run_id} was not posted to the chat: {e}")
+    return {
+        "user_id": user_id,
+        "agent_type": agent_type,
+        "name": name,
+        "run_id": str(body.run_id),
+        "text": text,
+        "at": int((body.finished_at or body.started_at).timestamp() * 1000),
+        "channels": list(channels or []),
+        "medium": medium,
+        "ok": ok,
+    }
