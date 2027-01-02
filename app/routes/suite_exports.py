@@ -7,6 +7,7 @@ own verified email so all document rendering and download links come from one en
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Any, Literal, Optional
@@ -14,7 +15,8 @@ from typing import Any, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.routes.agent_actions import get_current_user_payload
+from app.database import pg_service
+from app.routes.agent_actions import get_current_user_payload, require_internal_token
 from app.services.suite_mcp_client import SuiteMcpError, suite_mcp_client
 
 logger = logging.getLogger(__name__)
@@ -61,7 +63,23 @@ async def create_suite_export(
     email = str(user.get("email") or "").strip().lower()
     if not email:
         raise HTTPException(status_code=401, detail="Authenticated user email is required")
+    return _create(body, email)
 
+
+class InternalCreateRequest(CreateSuiteExportRequest):
+    user_id: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/internal/create", dependencies=[Depends(require_internal_token)])
+async def internal_create_suite_export(body: InternalCreateRequest) -> dict[str, Any]:
+    """The same for an agent: the caller names the tenant, the email is looked up here."""
+    user = await pg_service.get_user_by_id(body.user_id)
+    if not user or not user.get("is_active") or not user.get("email"):
+        raise HTTPException(status_code=404, detail="User not found")
+    return await asyncio.to_thread(_create, body, user["email"].strip().lower())
+
+
+def _create(body: CreateSuiteExportRequest, email: str) -> dict[str, Any]:
     fmt = _resolve_format(body.kind, body.format)
     try:
         res = suite_mcp_client.create_doc(
@@ -75,6 +93,9 @@ async def create_suite_export(
         )
     except SuiteMcpError as exc:
         logger.warning("suite_exports create failed for %s: %s", body.kind, exc)
+        # Suite's own wording for an account without a plan; worth passing on.
+        if "plan" in str(exc).lower():
+            raise HTTPException(status_code=403, detail="An Aivory Suite plan is needed to create documents") from exc
         raise HTTPException(status_code=502, detail="Could not create document in Aivory Suite") from exc
 
     dl = res.get("download") if isinstance(res.get("download"), dict) else {}
