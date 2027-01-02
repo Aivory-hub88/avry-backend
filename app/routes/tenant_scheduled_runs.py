@@ -14,6 +14,7 @@ Dashboard-facing (JWT auth):
     PATCH  /api/v1/tenant-scheduled-runs/{id}              -> pause / resume / edit
     POST   /api/v1/tenant-scheduled-runs/{id}/dismiss-lapsed -> clear a lapsed-approval flag
     DELETE /api/v1/tenant-scheduled-runs/{id}              -> soft-delete
+    GET    /api/v1/tenant-scheduled-runs/{id}/runs         -> run history (ADR-028)
 
 Internal (Cerveau-facing, X-Internal-Token):
     GET  /api/v1/tenant-scheduled-runs/internal/{user_id}/{agent_type}
@@ -24,6 +25,8 @@ Internal (Cerveau-facing, X-Internal-Token):
          -> the reconcile's ownership handshake
     POST /api/v1/tenant-scheduled-runs/internal/{id}/lapsed-approval
          -> ADR-009 §14: flag that a run raised a question nobody answered
+    POST /api/v1/tenant-scheduled-runs/internal/{id}/runs
+         -> ADR-028: one firing's start and outcome
 
 *** These schedules do not run yet. ***
 ADR-009 Phase 1 built the runtime half (a cron job can carry a tenant and
@@ -53,10 +56,12 @@ Two deliberate hard requirements, both learned the expensive way:
 import logging
 import os
 import re
+from datetime import datetime
 from typing import Optional
+from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from app.database.db_service import DatabaseService
@@ -89,6 +94,11 @@ _MAX_SCHEDULES_BY_TIER = {
 #: Smallest step allowed in the minute field. See `_reject_runaway_frequency`.
 _MIN_MINUTE_STEP = 15
 
+#: ADR-028: how much of a run's output is kept, and for how long.
+_MAX_SUMMARY_LEN = 4000
+_RUN_RETENTION_DAYS = 90
+_MAX_RUNS_PAGE = 100
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS product.tenant_scheduled_runs (
     id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -118,6 +128,24 @@ CREATE INDEX IF NOT EXISTS tenant_scheduled_runs_live_idx
 ALTER TABLE product.tenant_scheduled_runs
     ADD COLUMN IF NOT EXISTS last_lapsed_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS last_lapsed_tool TEXT;
+-- ADR-028 phase 1: one row per firing, reported by Cerveau.
+CREATE TABLE IF NOT EXISTS product.automation_runs (
+    id            UUID PRIMARY KEY,
+    schedule_id   UUID NOT NULL
+        REFERENCES product.tenant_scheduled_runs(id) ON DELETE CASCADE,
+    user_id       TEXT NOT NULL,
+    agent_type    TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    summary       TEXT,
+    error         TEXT,
+    credits_used  NUMERIC,
+    started_at    TIMESTAMPTZ NOT NULL,
+    finished_at   TIMESTAMPTZ,
+    CONSTRAINT automation_runs_status_check
+        CHECK (status IN ('running','ok','failed','waiting_approval','lapsed'))
+);
+CREATE INDEX IF NOT EXISTS automation_runs_schedule_idx
+    ON product.automation_runs (schedule_id, started_at DESC);
 """
 
 _schema_ready = False
@@ -604,6 +632,55 @@ def update_scheduled_run(
     return {"scheduled_run": _row_to_dict(row)}
 
 
+@router.get("/{run_id}/runs")
+def list_runs(
+    run_id: UUID,
+    limit: int = Query(20, ge=1, le=_MAX_RUNS_PAGE),
+    user: dict = Depends(get_current_user_payload),
+):
+    """This schedule's run history, newest first (ADR-028)."""
+    conn = _connect()
+    try:
+        _ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM product.tenant_scheduled_runs"
+                " WHERE id = %s AND user_id = %s AND deleted_at IS NULL",
+                (str(run_id), user["user_id"]),
+            )
+            if cur.fetchone() is None:
+                raise HTTPException(status_code=404, detail="Scheduled run not found")
+            cur.execute(
+                "SELECT id, status, summary, error, credits_used, started_at, finished_at"
+                "  FROM product.automation_runs"
+                " WHERE schedule_id = %s AND user_id = %s"
+                " ORDER BY started_at DESC LIMIT %s",
+                (str(run_id), user["user_id"], limit),
+            )
+            rows = cur.fetchall()
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"run history failed for {user['user_id']}/{run_id}: {e}")
+        raise HTTPException(status_code=503, detail="Scheduled-run store unavailable")
+    finally:
+        conn.close()
+    return {"runs": [_run_to_dict(r) for r in rows]}
+
+
+def _run_to_dict(row) -> dict:
+    row_id, status, summary, error, credits_used, started_at, finished_at = row
+    return {
+        "id": str(row_id),
+        "status": status,
+        "summary": summary,
+        "error": error,
+        "credits_used": float(credits_used) if credits_used is not None else None,
+        "started_at": started_at.isoformat() if started_at else None,
+        "finished_at": finished_at.isoformat() if finished_at else None,
+    }
+
+
 @router.post("/{run_id}/dismiss-lapsed")
 def dismiss_lapsed_approval(run_id: str, user: dict = Depends(get_current_user_payload)):
     """Acknowledge a `last_lapsed_at` flag and clear it.
@@ -845,3 +922,84 @@ def internal_flag_lapsed_approval(run_id: str, body: LapsedApprovalRequest):
     finally:
         conn.close()
     return {"status": "ok", "id": run_id}
+
+
+class RunReportRequest(BaseModel):
+    """One firing of a schedule, as Cerveau saw it. Sent twice per firing with
+    the same `run_id`: once as `running`, once with the outcome."""
+
+    run_id: UUID
+    status: str
+    started_at: datetime
+    finished_at: Optional[datetime] = None
+    summary: Optional[str] = None
+    error: Optional[str] = None
+
+    @field_validator("status")
+    @classmethod
+    def _check_status(cls, v: str) -> str:
+        if v not in ("running", "ok", "failed"):
+            raise ValueError("status must be one of: running, ok, failed")
+        return v
+
+    @field_validator("summary", "error")
+    @classmethod
+    def _truncate(cls, v: Optional[str]) -> Optional[str]:
+        # Truncated, not refused: a long report is still a run that happened.
+        # Postgres TEXT cannot hold NUL.
+        return v.replace("\x00", "")[:_MAX_SUMMARY_LEN] if v is not None else None
+
+
+@router.post("/internal/{schedule_id}/runs", dependencies=[Depends(require_internal_token)])
+def internal_record_run(schedule_id: UUID, body: RunReportRequest):
+    """Record a firing (ADR-028 phase 1).
+
+    The owner is copied from the schedule row, never taken from the caller. A
+    finished run is never moved back to `running` by a late or repeated
+    report, and a `run_id` cannot be reused across schedules. A soft-deleted
+    schedule answers 404: its history is no longer reachable by anyone.
+    """
+    conn = _connect()
+    try:
+        _ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT user_id, agent_type FROM product.tenant_scheduled_runs"
+                " WHERE id = %s AND deleted_at IS NULL",
+                (str(schedule_id),),
+            )
+            owner = cur.fetchone()
+            if owner is None:
+                raise HTTPException(status_code=404, detail="Scheduled run not found")
+            cur.execute(
+                """
+                INSERT INTO product.automation_runs AS r
+                    (id, schedule_id, user_id, agent_type, status, summary, error,
+                     started_at, finished_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE
+                   SET status = EXCLUDED.status,
+                       summary = EXCLUDED.summary,
+                       error = EXCLUDED.error,
+                       finished_at = EXCLUDED.finished_at
+                 WHERE r.schedule_id = EXCLUDED.schedule_id AND r.status = 'running'
+                """,
+                (
+                    str(body.run_id), str(schedule_id), owner[0], owner[1], body.status,
+                    body.summary, body.error, body.started_at, body.finished_at,
+                ),
+            )
+            cur.execute(
+                "DELETE FROM product.automation_runs"
+                " WHERE schedule_id = %s AND started_at < now() - make_interval(days => %s)",
+                (str(schedule_id), _RUN_RETENTION_DAYS),
+            )
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"run report failed for schedule {schedule_id}: {e}")
+        raise HTTPException(status_code=503, detail="Scheduled-run store unavailable")
+    finally:
+        conn.close()
+    return {"status": "ok", "id": str(body.run_id)}
