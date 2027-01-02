@@ -8,6 +8,7 @@ and per-user tenant headers (X-Aivory-User-Email, X-Aivory-Agent-Id).
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 from typing import Any, Optional
@@ -139,7 +140,25 @@ class SuiteMcpClient:
             args["payload"] = payload
         if format:
             args["format"] = format
-        return self.call_tool("suite_create_doc", args, user_email=user_email, agent_id=agent_id)
+        # Creating has its own route: the MCP route needs a document pass, which
+        # cannot exist for a document that does not exist yet.
+        token = os.getenv("SUITE_INTERNAL_TOKEN")
+        if not token:
+            raise SuiteMcpError("SUITE_INTERNAL_TOKEN is not configured")
+        req = urllib.request.Request(
+            f"{self.base_url}/api/v1/suite/internal/agent-documents",
+            data=json.dumps({"email": user_email.strip().lower(), "agent": agent_id, "arguments": args}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Internal-Token": token},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise SuiteMcpError(f"Suite HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise SuiteMcpError(f"Suite connection failed: {exc.reason}") from exc
 
     def paper_write_blocks(
         self,
