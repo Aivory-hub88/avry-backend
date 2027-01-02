@@ -412,6 +412,14 @@ async def database_status():
     }
 
 
+try:
+    from app.routes.suite_exports import router as suite_exports_router
+    app.include_router(suite_exports_router)
+    print("[OK] Suite export routes registered")
+except Exception as e:
+    print(f"[!] Suite export routes failed: {e}")
+
+
 @app.get("/")
 async def root():
     return {"service": "AVRY Backend Service", "version": "1.0.0"}
